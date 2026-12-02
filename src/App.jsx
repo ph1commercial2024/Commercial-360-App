@@ -11,6 +11,8 @@ import { accessState } from "./lib/access";
 import { isNetworkError, timedFetch, CONNECTION_DROPPED_SAVE_MSG } from "./lib/fetchTimeout";
 import { emptyAgreement, loadAgreement, agreementData, agreementMissing, isSuggested, renderAgreement, agreementNo, agreementFileName, parseAmount, pesoWords, pesoFigures, WORK_TYPES, DP_SUGGESTIONS, BILLING_TYPES, BILLING_SUGGESTIONS, RETENTION_SUGGESTIONS, PRICE_TYPES, PRICE_SUGGESTIONS, COMMENCEMENT_SUGGESTIONS, dpWording } from "./lib/agreement";
 import agreementTemplateUrl from "./assets/construction_agreement_template.docx?url";
+import { htmlEsc, escDeep } from "./lib/html";
+import { DEFAULT_SIGNATORIES, parseSignatorySettings, buildSignatories, applySignatories, signatoryBlocks, canAwardVendor, directVendorOptions, lastNoaNumber, directStartMissing } from "./lib/directRfa";
 import { PROJECT_TYPES, AREA_KIND_LABEL, defaultAreas, setTowerCount, towerCount, addArea, hasAreaName, activeAreas, totalUnits, areaSummary, areaNames, switchType } from "./lib/projectAreas";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
@@ -20,8 +22,8 @@ import * as XLSX from "xlsx";
 async function sendEmail(to, subject, html) {
   try {
     const { data: { session } } = await supabase.auth.getSession();
-    if (!session?.access_token) { console.error("Email not sent: not logged in"); return; }
-    await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/send-email`, {
+    if (!session?.access_token) { console.error("Email not sent: not logged in"); return false; }
+    const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/send-email`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -30,8 +32,11 @@ async function sendEmail(to, subject, html) {
       },
       body: JSON.stringify({ to, subject, html }),
     });
+    if (!res.ok) console.error("Email not sent:", res.status);
+    return res.ok;
   } catch (err) {
     console.error("Email send failed:", err);
+    return false;
   }
 }
 
@@ -274,6 +279,7 @@ function can(profile, action) {
     case "pr.create_rfa":         return ["Commercial Officer","Commercial Manager","D&C Head"].includes(pos);
     // RFA
     case "rfa.create":            return ["Commercial Officer","Commercial Manager"].includes(pos);
+    case "rfa.direct":            return ["Commercial Officer","Commercial Manager"].includes(pos);
     case "rfa.submit":            return ["Commercial Officer","Commercial Manager"].includes(pos);
     case "rfa.withdraw":          return ["Commercial Officer","Commercial Manager"].includes(pos);
     case "rfa.review":            return ["Commercial Officer","Commercial Manager"].includes(pos);
@@ -1074,6 +1080,7 @@ function DashboardPage({ setPage, setSelectedPRId, profile }) {
     let query = supabase
       .from("purchase_requests")
       .select(`id, pr_number, description, status, is_rush, created_at, start_date, end_date, budget_status, group_manager_id, areas, projects (name, business_unit, areas), reviewer:profiles!purchase_requests_pr_reviewer_id_fkey (full_name)`)
+      .eq("is_direct", false)   // PRs made behind a Direct RFA are not real requests
       .order("created_at", { ascending: false });
 
     // Filter by position
@@ -4285,6 +4292,41 @@ function SettingsPage({ profile }) {
 
   useEffect(() => { fetchBusinessUnits(); fetchLeadTimes(); fetchGroupManagers(); fetchAllUsers(); fetchClassRulesSettings(); fetchFieldReqsSettings(); fetchTradeCategories(); }, []);
 
+  // RFA signatories by award amount (key "rfa_signatories")
+  const [sig, setSig] = useState(DEFAULT_SIGNATORIES);
+  const [sigSaving, setSigSaving] = useState(false);
+  const [sigSaved, setSigSaved] = useState(false);
+  const [sigLoad, setSigLoad] = useState("loading");   // loading | ok | error message
+  useEffect(() => {
+    let alive = true;
+    supabase.from("settings").select("value").eq("key", "rfa_signatories").maybeSingle()
+      .then(({ data, error }) => {
+        if (!alive) return;
+        if (error) { setSigLoad(error.message); return; }   // never show defaults as if they were saved
+        setSig(parseSignatorySettings(data?.value)); setSigLoad("ok");
+      });
+    return () => { alive = false; };
+  }, []);
+  const setSigPerson = (who, field, value) => setSig(p => ({ ...p, [who]: { ...p[who], [field]: value } }));
+  const saveSignatories = async () => {
+    if (sigLoad !== "ok") return;
+    const t = Number(String(sig.threshold).replace(/,/g, ""));
+    if (!Number.isFinite(t) || t <= 0) { alert("The amount limit must be a number above zero."); return; }
+    for (const [who, label] of [["dcHead", "D&C Head"], ["financeHead", "Finance Head"], ["president", "President"]]) {
+      if (!(sig[who].name || "").trim() || !(sig[who].title || "").trim()) { alert(`Fill in the ${label}'s name and title.`); return; }
+    }
+    const value = JSON.stringify({ threshold: t, dcHead: sig.dcHead, financeHead: sig.financeHead, president: sig.president });
+    setSigSaving(true);
+    const { data: existing, error: fErr } = await supabase.from("settings").select("key").eq("key", "rfa_signatories").maybeSingle();
+    const { error } = fErr ? { error: fErr } : existing
+      ? await supabase.from("settings").update({ value }).eq("key", "rfa_signatories")
+      : await supabase.from("settings").insert({ key: "rfa_signatories", value });
+    setSigSaving(false);
+    if (error) { alert("Could not save the signatories: " + error.message); return; }
+    setSig(parseSignatorySettings(value));
+    setSigSaved(true); setTimeout(() => setSigSaved(false), 2500);
+  };
+
   const fetchClassRulesSettings = async () => {
     const { data } = await supabase.from("settings").select("value").eq("key", "classification_rules").maybeSingle();
     if (data?.value) {
@@ -4517,6 +4559,7 @@ function SettingsPage({ profile }) {
     { key: "general",          label: "General" },
     { key: "group_managers",   label: "Managers" },
     { key: "business_units",   label: "Business Units" },
+    { key: "rfa_signatories",  label: "RFA Signatories" },
     { key: "trade_categories", label: "Trade Categories" },
     ...(isSuperAdmin ? [{ key: "class_rules", label: "Classification Rules" }] : []),
     ...(isSuperAdmin ? [{ key: "field_requirements", label: "Field Requirements" }] : []),
@@ -4569,6 +4612,50 @@ function SettingsPage({ profile }) {
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                   <button style={styles.btnPrimary} onClick={saveLeadTimes} disabled={savingLT}>{savingLT ? "Saving…" : "Save lead times"}</button>
                   {ltSaved && <span style={{ fontSize: 12, color: C.greenText, fontWeight: 500 }}>✓ Saved successfully</span>}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* RFA signatories */}
+          {settingsSection === "rfa_signatories" && (
+            <div style={{ ...styles.card, marginBottom: 16 }}>
+              <h3 style={styles.cardTitle}>RFA signatories</h3>
+              <p style={{ fontSize: 12, color: C.textSec, margin: "0 0 16px" }}>
+                Fill the approval blocks of every RFA package (Recommendation for Award, NOA/NTP). Prepared by is the officer who prepared the RFA; Reviewed by is the Commercial Manager who approved it. Names can still be edited on each package before printing.
+              </p>
+              <div style={{ marginBottom: 16, maxWidth: 260 }}>
+                <label style={styles.label} htmlFor="sig-threshold">Amount limit (₱)</label>
+                <input id="sig-threshold" inputMode="decimal" value={sig.threshold} disabled={!canManage}
+                  onChange={e => setSig(p => ({ ...p, threshold: e.target.value }))} style={{ ...styles.input, ...(canManage ? {} : styles.inputDisabled) }} />
+                <p style={styles.hint}>The awarded total as quoted. Exactly this amount counts as “up to”.</p>
+              </div>
+              {[["dcHead", "D&C Head"], ["financeHead", "Finance Head"], ["president", "President"]].map(([who, label]) => (
+                <div key={who} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 12 }}>
+                  <div>
+                    <label style={styles.label} htmlFor={`sig-${who}-name`}>{label}: name</label>
+                    <input id={`sig-${who}-name`} value={sig[who].name} disabled={!canManage} onChange={e => setSigPerson(who, "name", e.target.value)} style={{ ...styles.input, ...(canManage ? {} : styles.inputDisabled) }} />
+                  </div>
+                  <div>
+                    <label style={styles.label} htmlFor={`sig-${who}-title`}>{label}: title</label>
+                    <input id={`sig-${who}-title`} value={sig[who].title} disabled={!canManage} onChange={e => setSigPerson(who, "title", e.target.value)} style={{ ...styles.input, ...(canManage ? {} : styles.inputDisabled) }} />
+                  </div>
+                </div>
+              ))}
+              <div style={{ background: C.offWhite, border: `1px solid ${C.border}`, borderRadius: 8, padding: "10px 14px", fontSize: 12, color: C.textSec, margin: "4px 0 16px", lineHeight: 1.6 }}>
+                <div><strong style={{ color: C.textPri }}>Up to the limit:</strong> endorsed by the D&amp;C Head, approved by the Finance Head.</div>
+                <div><strong style={{ color: C.textPri }}>Above the limit:</strong> endorsed by the D&amp;C Head and the Finance Head, approved by the President.</div>
+                <div>The D&amp;C Head also signs for the Client on the Contract Agreement and Term Sheet.</div>
+              </div>
+              {sigLoad !== "ok" && sigLoad !== "loading" && (
+                <div role="alert" style={{ background: C.redBg, color: C.redText, borderRadius: 8, padding: "8px 12px", fontSize: 12, marginBottom: 12 }}>
+                  The saved signatories could not be loaded ({sigLoad}). Reload the page before making changes.
+                </div>
+              )}
+              {canManage && (
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <button style={{ ...styles.btnPrimary, opacity: sigLoad === "ok" ? 1 : 0.5 }} onClick={saveSignatories} disabled={sigSaving || sigLoad !== "ok"}>{sigSaving ? "Saving…" : "Save signatories"}</button>
+                  {sigSaved && <span style={{ fontSize: 12, color: C.greenText, fontWeight: 500 }}>✓ Saved</span>}
                 </div>
               )}
             </div>
@@ -5195,6 +5282,7 @@ function RFPCreatePage({ profile, setPage }) {
       .from("purchase_requests")
       .select("id, pr_number, description, start_date, projects(name), profiles!purchase_requests_prepared_by_fkey(full_name)")
       .eq("status", "Approved")
+      .eq("is_direct", false)
       .order("created_at", { ascending: false });
     if (!data) return;
 
@@ -6830,7 +6918,7 @@ function VendorsPage({ profile, tab = "directory", sidebarCollapsed = false, set
   setLoading(true);
   const { data, error } = await supabase
     .from("vendors")
-    .select("id, vendor_code, accreditation_status, subcontractor_class, return_notes, reviewed_at, accredited_at, created_at, profile_id")
+    .select("id, vendor_code, accreditation_status, subcontractor_class, return_notes, reviewed_at, accredited_at, created_at, profile_id, registered_via_rfa")
     .order("created_at", { ascending: false });
 
   if (error) { console.error("Vendors error:", error); setLoading(false); return; }
@@ -7445,6 +7533,12 @@ function VendorsPage({ profile, tab = "directory", sidebarCollapsed = false, set
                         <tr key={t.token} style={{ borderBottom: i < visibleRows.length - 1 ? "1px dashed #E5E7EB" : "none" }}>
                           <td style={{ padding: "9px 14px" }}>
                             <div style={{ fontWeight: 500, color: C.textPri }}>{t.invited_email}</div>
+                            {linked?.registered_via_rfa && (
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3 }}>
+                                <span style={{ fontSize: 11, color: C.textSec }}>{linked.vendor_company_info?.company_name || ""}</span>
+                                <span title="Registered by staff from an RFA; can be awarded once before accreditation" style={{ fontSize: 10, fontWeight: 700, background: C.amberBg, color: C.amberText, padding: "1px 7px", borderRadius: 99 }}>New (from RFA)</span>
+                              </div>
+                            )}
                           </td>
                           <td style={{ padding: "9px 14px", color: C.textSec, whiteSpace: "nowrap" }}>{fmt(t.created_at)}</td>
                           <td style={{ padding: "9px 14px" }}>{linkStatusBadge(t)}</td>
@@ -11291,6 +11385,203 @@ function RFQDetailPage({ profile, rfqId, setPage }) {
 }
 
 // ─── RFA LIST PAGE ────────────────────────────────────────────────────────────
+// ─── DIRECT RFA (NO PR) ───────────────────────────────────────────────────────
+function DirectTag() {
+  return <span title="Started without a Purchase Request" style={{ display: "inline-block", fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: "#374151", color: "#fff", letterSpacing: "0.04em" }}>DIRECT</span>;
+}
+
+// Starts an RFA for work that has no PR: makes a hidden, already-approved "Direct" PR (DPR-…) and opens the RFA form on it.
+function DirectRFAStartPage({ profile, setPage, setSelectedRFAId, setRfaPRId }) {
+  const [projects, setProjects] = useState([]);
+  const [bus, setBus] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [showMissing, setShowMissing] = useState(false);
+  const [f, setF] = useState({ projectId: "", areaIds: [], description: "", startDate: "", endDate: "", remarks: "" });
+  const [lines, setLines] = useState([{ id: uid(), description: "", qty: "1", unit: "lot" }]);
+
+  useEffect(() => {
+    let alive = true;
+    Promise.all([
+      supabase.from("projects").select("id, name, short_name, project_code, business_unit, address, areas").eq("status", "active").order("name"),
+      supabase.from("business_units").select("name, address"),
+    ]).then(([p, b]) => {
+      if (!alive) return;
+      if (p.error || b.error) setLoadError((p.error || b.error).message);
+      setProjects(p.data || []); setBus(b.data || []); setLoading(false);
+    });
+    return () => { alive = false; };
+  }, []);
+
+  if (!can(profile, "rfa.direct")) {
+    return <div style={styles.pageBody}><div style={{ ...styles.card, maxWidth: 560, margin: "40px auto", textAlign: "center" }}>
+      <h3 style={styles.cardTitle}>Not available for your role</h3>
+      <p style={{ fontSize: 13, color: C.textSec, margin: 0 }}>Only Commercial Officers, Commercial Managers and admins can start an RFA without a PR.</p>
+    </div></div>;
+  }
+
+  const project = projects.find(p => String(p.id) === String(f.projectId));
+  const bu = bus.find(b => b.name === project?.business_unit);
+  const areas = activeAreas(project?.areas);
+  const missing = directStartMissing(f);
+  const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+  const roBox = { ...styles.input, background: C.offWhite, color: C.textPri, minHeight: 38, display: "flex", alignItems: "center", borderStyle: "dashed" };
+
+  const create = async () => {
+    if (missing.length) { setShowMissing(true); return; }
+    setSaving(true);
+    try {
+      const { data: prNumber, error: numErr } = await supabase.rpc("next_direct_pr_number");
+      if (numErr || !prNumber) {
+        alert(isNetworkError(numErr?.message || "") ? CONNECTION_DROPPED_SAVE_MSG
+          : "Could not start the RFA: " + (numErr?.message || "no number returned") + (String(numErr?.message || "").includes("next_direct_pr_number") ? "\n\nRun supabase/migrations/direct_rfa.sql first." : ""));
+        return;
+      }
+      const { data: pr, error } = await supabase.from("purchase_requests").insert({
+        pr_number: prNumber, is_direct: true, prepared_by: profile.id,
+        project_id: parseInt(f.projectId), areas: f.areaIds,
+        description: f.description.trim(), justification: "Direct RFA (no Purchase Request)",
+        is_rush: false, start_date: f.startDate, end_date: f.endDate,
+        remarks: f.remarks.trim() || null,
+        status: "Approved", current_step: "Approved",
+      }).select("id, pr_number").single();
+      if (error) { alert(isNetworkError(error.message) ? CONNECTION_DROPPED_SAVE_MSG : "Could not start the RFA: " + error.message); return; }
+      const rows = lines.filter(l => l.description.trim()).map((l, i) => ({
+        pr_id: pr.pr_number, description: l.description.trim(),
+        quantity: String(l.qty).trim() && !isNaN(Number(l.qty)) ? Number(l.qty) : null,
+        unit_of_measure: l.unit.trim() || "lot", sort_order: i,
+      }));
+      if (rows.length) {
+        const { error: sErr } = await supabase.from("scope_items").insert(rows);
+        if (sErr) alert("The RFA was started, but its scope lines could not be saved:\n\n" + sErr.message + "\n\nYou can add the lines in the vendor quotations.");
+      }
+      // Create the Draft RFA now, so the Direct work is listed on the RFA page even if nothing else is saved
+      const { data: rfa, error: rErr } = await supabase.from("rfas")
+        .insert({ pr_id: pr.pr_number, status: "Draft", created_by: profile.id, procurement_strategy: "Competitive Bid" })
+        .select("id").single();
+      if (rErr || !rfa) {
+        alert("The project details were saved, but the RFA could not be created: " + (rErr?.message || "unknown error") + "\n\nPlease try again or tell the administrator.");
+        return;
+      }
+      setRfaPRId(null);
+      setSelectedRFAId(rfa.id);
+      setPage("rfa_form");
+    } catch (e) {
+      alert(isNetworkError(e?.message || "") ? CONNECTION_DROPPED_SAVE_MSG : "Could not start the RFA: " + (e?.message || e));
+    } finally { setSaving(false); }
+  };
+
+  const req = <span style={styles.required}>*</span>;
+  return (
+    <div style={styles.pageBody}>
+      <div style={{ maxWidth: 760, margin: "0 auto" }}>
+        <div style={{ marginBottom: 14 }}>
+          <button style={{ ...styles.btnGhost, fontSize: 12, padding: "5px 12px" }} onClick={() => setPage("rfa_list")}>← Back to RFAs</button>
+        </div>
+        <div style={{ ...styles.card, marginBottom: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
+            <h3 style={{ ...styles.cardTitle, margin: 0 }}>New RFA without a Purchase Request</h3><DirectTag />
+          </div>
+          <p style={{ fontSize: 12, color: C.textSec, margin: "0 0 18px" }}>
+            Choose the project and describe the works. The RFA opens next, where you type the vendors’ quotations and recommend one, as usual. No PR approval or lead time is needed.
+          </p>
+          {loadError && <div style={{ background: C.redBg, color: C.redText, borderRadius: 8, padding: "8px 12px", fontSize: 12, marginBottom: 12 }}>Could not load projects: {loadError}</div>}
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <label style={styles.label} htmlFor="drfa-project">Project {req}</label>
+              <select id="drfa-project" value={f.projectId} disabled={loading} onChange={e => setF(p => ({ ...p, projectId: e.target.value, areaIds: [] }))} style={styles.input}>
+                <option value="">{loading ? "Loading projects…" : "Select a project"}</option>
+                {projects.map(p => <option key={p.id} value={p.id}>{projectLabel(p)}</option>)}
+              </select>
+            </div>
+            <div>
+              <label style={styles.label}>Business unit (Client)</label>
+              <div style={roBox}>{project ? (project.business_unit || <span style={{ color: C.amberText }}>Not set on the project</span>) : <span style={{ color: C.textTer }}>From the project</span>}</div>
+            </div>
+            <div>
+              <label style={styles.label}>Client office address</label>
+              <div style={roBox}>{!project ? <span style={{ color: C.textTer }}>From the business unit</span> : bu?.address ? bu.address : <span style={{ color: C.amberText }}>Not set yet (Settings › Business Units)</span>}</div>
+            </div>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <label style={styles.label}>Project site address</label>
+              <div style={roBox}>{!project ? <span style={{ color: C.textTer }}>From the project</span> : project.address || <span style={{ color: C.amberText }}>Not set on the project</span>}</div>
+            </div>
+            {areas.length > 0 && (
+              <div style={{ gridColumn: "1 / -1" }}>
+                <label style={styles.label}>Areas covered</label>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                  {areas.map(a => {
+                    const on = f.areaIds.includes(a.id);
+                    return <button type="button" key={a.id} onClick={() => set("areaIds", on ? f.areaIds.filter(x => x !== a.id) : [...f.areaIds, a.id])}
+                      aria-pressed={on}
+                      style={{ fontSize: 12, padding: "6px 12px", borderRadius: 20, cursor: "pointer", border: `1px solid ${on ? C.coral : C.border}`, background: on ? C.coralLight : C.white, color: on ? C.coralDark : C.textPri, fontWeight: on ? 600 : 400 }}>{a.name}</button>;
+                  })}
+                </div>
+              </div>
+            )}
+            <div style={{ gridColumn: "1 / -1" }}>
+              <label style={styles.label} htmlFor="drfa-desc">Works description {req}</label>
+              <input id="drfa-desc" value={f.description} onChange={e => set("description", e.target.value)} maxLength={300}
+                placeholder="e.g. Site development works including roads and drainage" style={styles.input} />
+              <p style={styles.hint}>Appears as the works in the NOA, Term Sheet and Contract Agreement.</p>
+            </div>
+            <div>
+              <label style={styles.label}>Target start {req}</label>
+              <DatePicker selected={fromDateStr(f.startDate)} onChange={d => set("startDate", d ? toDateStr(d) : "")}
+                placeholderText="Select start date" dateFormat="MMM d, yyyy" wrapperClassName="date-picker-wrapper"
+                customInput={<input style={{ ...styles.input, cursor: "pointer" }} />} />
+            </div>
+            <div>
+              <label style={styles.label}>Target end {req}</label>
+              <DatePicker selected={fromDateStr(f.endDate)} onChange={d => set("endDate", d ? toDateStr(d) : "")}
+                minDate={fromDateStr(f.startDate) || undefined}
+                placeholderText="Select end date" dateFormat="MMM d, yyyy" wrapperClassName="date-picker-wrapper"
+                customInput={<input style={{ ...styles.input, cursor: "pointer" }} />} />
+              <p style={styles.hint}>Vendor completion dates are checked against this.</p>
+            </div>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <label style={styles.label}>Scope items <span style={{ color: C.textTer, fontWeight: 400 }}>(optional, copied into each vendor’s quotation)</span></label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {lines.map((l, i) => (
+                  <div key={l.id} style={{ display: "grid", gridTemplateColumns: "1fr 80px 90px 32px", gap: 6 }}>
+                    <input aria-label={`Item ${i + 1}`} value={l.description} placeholder="Item description" style={{ ...styles.input, margin: 0 }}
+                      onChange={e => setLines(ls => ls.map(x => x.id === l.id ? { ...x, description: e.target.value } : x))} />
+                    <input aria-label={`Quantity ${i + 1}`} value={l.qty} inputMode="decimal" style={{ ...styles.input, margin: 0 }}
+                      onChange={e => setLines(ls => ls.map(x => x.id === l.id ? { ...x, qty: e.target.value } : x))} />
+                    <input aria-label={`Unit ${i + 1}`} value={l.unit} style={{ ...styles.input, margin: 0 }}
+                      onChange={e => setLines(ls => ls.map(x => x.id === l.id ? { ...x, unit: e.target.value } : x))} />
+                    <button type="button" aria-label={`Remove item ${i + 1}`} disabled={lines.length === 1}
+                      onClick={() => setLines(ls => ls.filter(x => x.id !== l.id))}
+                      style={{ background: "none", border: "none", cursor: lines.length === 1 ? "default" : "pointer", color: C.textTer, fontSize: 16 }}>✕</button>
+                  </div>
+                ))}
+              </div>
+              <button type="button" style={{ ...styles.btnGhost, fontSize: 12, padding: "5px 12px", marginTop: 8 }}
+                onClick={() => setLines(ls => [...ls, { id: uid(), description: "", qty: "1", unit: "lot" }])}>+ Add item</button>
+            </div>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <label style={styles.label} htmlFor="drfa-remarks">Remarks</label>
+              <textarea id="drfa-remarks" rows={2} value={f.remarks} onChange={e => set("remarks", e.target.value)} style={{ ...styles.input, resize: "vertical", lineHeight: 1.5 }} />
+            </div>
+          </div>
+
+          {showMissing && missing.length > 0 && (
+            <div role="alert" style={{ marginTop: 14, background: C.amberBg, color: C.amberText, borderRadius: 8, padding: "10px 14px", fontSize: 12 }}>
+              <strong>Still needed:</strong> {missing.join(" · ")}
+            </div>
+          )}
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 18 }}>
+            <button style={styles.btnGhost} onClick={() => setPage("rfa_list")}>Cancel</button>
+            <button style={{ ...styles.btnPrimary, opacity: saving ? 0.7 : 1 }} disabled={saving} onClick={create}>{saving ? "Starting…" : "Create RFA and continue"}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function RFAListPage({ profile, setPage, setSelectedRFAId, setRfaPRId }) {
   const [rfas, setRfas] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -11321,16 +11612,17 @@ function RFAListPage({ profile, setPage, setSelectedRFAId, setRfaPRId }) {
     setLoading(true);
     const { data } = await supabase
       .from("rfas")
-      .select(`id, rfa_number, status, awarded_slot, created_at, purchase_requests (id, pr_number, projects (name, business_unit)), creator:profiles!rfas_created_by_fkey (full_name)`)
+      .select(`id, rfa_number, status, awarded_slot, created_at, purchase_requests (id, pr_number, is_direct, projects (name, business_unit)), creator:profiles!rfas_created_by_fkey (full_name)`)
       .order("created_at", { ascending: false });
     if (data) {
-      const prIds = data.map(r => r.purchase_requests?.pr_number).filter(Boolean);
+      // documents are keyed by the PR number (older ones by the PR row id)
+      const prIds = data.flatMap(r => [r.purchase_requests?.pr_number, r.purchase_requests?.id != null ? String(r.purchase_requests.id) : null]).filter(Boolean);
       let prsWithDocs = new Set();
       if (prIds.length) {
         const { data: docRows } = await supabase.from("rfa_documents").select("pr_id").in("pr_id", prIds);
         (docRows || []).forEach(d => prsWithDocs.add(d.pr_id));
       }
-      setRfas(data.map(r => ({ ...r, hasDocuments: prsWithDocs.has(r.purchase_requests?.pr_number) })));
+      setRfas(data.map(r => ({ ...r, hasDocuments: prsWithDocs.has(r.purchase_requests?.pr_number) || prsWithDocs.has(String(r.purchase_requests?.id)) })));
     }
     setLoading(false);
   };
@@ -11384,6 +11676,10 @@ function RFAListPage({ profile, setPage, setSelectedRFAId, setRfaPRId }) {
             </div>
             <MultiSelect options={rfaBuOptions} value={buFilter} onChange={setBuFilter} placeholder="All Business Units" />
             <MultiSelect options={rfaProjectOptions} value={projectFilter} onChange={setProjectFilter} placeholder="All Projects" />
+            {can(profile, "rfa.direct") && (
+              <button style={{ ...styles.btnPrimary, whiteSpace: "nowrap" }} onClick={() => setPage("rfa_direct")}
+                title="Start an RFA for work that has no Purchase Request">+ New RFA (no PR)</button>
+            )}
           </div>
 
           {/* Table */}
@@ -11393,7 +11689,7 @@ function RFAListPage({ profile, setPage, setSelectedRFAId, setRfaPRId }) {
             <div style={{ textAlign: "center", padding: 48, color: C.textTer, background: C.white, borderRadius: 14, border: `1px solid ${C.border}`, boxShadow: "0 1px 3px rgba(0,0,0,0.06), 0 4px 16px rgba(0,0,0,0.08)" }}>
               <div style={{ fontSize: 32, marginBottom: 10 }}>📋</div>
               <div style={{ fontSize: 14, fontWeight: 500, color: C.textSec }}>No Recommendations for Award yet</div>
-              <div style={{ fontSize: 12, color: C.textTer, marginTop: 4 }}>RFAs are created from approved Purchase Requests.</div>
+              <div style={{ fontSize: 12, color: C.textTer, marginTop: 4 }}>RFAs are created from approved Purchase Requests{can(profile, "rfa.direct") ? ", or with + New RFA (no PR)" : ""}.</div>
             </div>
           ) : (
             <div style={{ background: C.white, border: `1px solid ${C.border}`, borderRadius: 14, boxShadow: "0 1px 3px rgba(0,0,0,0.06), 0 4px 16px rgba(0,0,0,0.08)", overflow: "hidden" }}>
@@ -11415,7 +11711,7 @@ function RFAListPage({ profile, setPage, setSelectedRFAId, setRfaPRId }) {
                       onMouseOver={e => e.currentTarget.style.background = C.offWhite}
                       onMouseOut={e => e.currentTarget.style.background = "transparent"}>
                       <td style={{ padding: "9px 14px", fontSize: 13, fontWeight: 600, color: C.coral, fontFamily: "monospace" }}>{rfa.rfa_number}</td>
-                      <td style={{ padding: "9px 14px", fontSize: 12, color: C.textPri }}>{rfa.purchase_requests?.pr_number || "—"}</td>
+                      <td style={{ padding: "9px 14px", fontSize: 12, color: C.textPri }}>{rfa.purchase_requests?.is_direct ? <DirectTag /> : (rfa.purchase_requests?.pr_number || "—")}</td>
                       <td style={{ padding: "9px 14px", fontSize: 12, color: C.textSec }}>{rfa.purchase_requests?.projects?.name || "—"}</td>
                       <td style={{ padding: "9px 14px" }}>
                         <div style={{ display: "flex", flexDirection: "column", gap: 3, alignItems: "flex-start" }}>
@@ -11531,6 +11827,23 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
   const [issuedDocs, setIssuedDocs]               = useState([]);
   const [buLogoUrl, setBuLogoUrl]                 = useState(null);
   const [rfaCreatedBy, setRfaCreatedBy]           = useState(null);
+  const [rfaApprovedBy, setRfaApprovedBy]         = useState(null);
+  const [rfaNoaNumber, setRfaNoaNumber]           = useState("");
+  const [lastNoa, setLastNoa]                     = useState("");
+  const [genWarn, setGenWarn]                     = useState([]);
+  // vendor id → awards on OTHER submitted/approved RFAs (a vendor registered from an RFA may be awarded once)
+  const [awardCounts, setAwardCounts]             = useState({});
+  const [sigSettings, setSigSettings]             = useState(DEFAULT_SIGNATORIES);
+  const [buAddress, setBuAddress]                 = useState("");
+  const [regSlot, setRegSlot]                     = useState(null);   // vendor slot the "Register new vendor" form fills
+  const [regForm, setRegForm]                     = useState({});
+  const [regSaving, setRegSaving]                 = useState(false);
+  const [regError, setRegError]                   = useState("");
+  const [loadWarn, setLoadWarn]                   = useState([]);   // lookups that failed (shown in the Generate form)
+  // The header's Submit/Approve buttons keep an older copy of this component's functions,
+  // so the award check reads the latest vendors/award through this ref
+  const awardRef = useRef({});
+  useEffect(() => { awardRef.current = { vendors, awardedSlot, vendorList, rfaId }; });
   const [rfaReturnComment, setRfaReturnComment]   = useState("");
   const [editLog, setEditLog]                     = useState([]);
   const [returnModal, setReturnModal]             = useState(false);
@@ -11568,6 +11881,36 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
   const toggleSection = key => setCollapsed(p => ({ ...p, [key]: !p[key] }));
 
   useEffect(() => { fetchData(); }, []);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const [{ data: st }, { data: awarded }] = await Promise.all([
+        supabase.from("settings").select("value").eq("key", "rfa_signatories").maybeSingle(),
+        supabase.from("rfas").select("id, awarded_slot, rfa_vendors(slot, payment_term_data)")
+          .in("status", ["Approved", "Completed"]).not("awarded_slot", "is", null),
+      ]).then(([a, b]) => { if (a.error) setLoadWarn(w => [...w, "signatories"]); return [a, b]; });
+      if (!alive) return;
+      setSigSettings(parseSignatorySettings(st?.value));
+      const counts = {};
+      (awarded || []).filter(r => String(r.id) !== String(initialRfaId)).forEach(r => {
+        const row = (r.rfa_vendors || []).find(x => x.slot === r.awarded_slot);
+        const vid = row?.payment_term_data?.__vendor_id;
+        if (vid) counts[vid] = (counts[vid] || 0) + 1;
+      });
+      setAwardCounts(counts);
+    })();
+    return () => { alive = false; };
+  }, [initialRfaId]);
+
+  useEffect(() => {
+    const name = pr?.projects?.business_unit;
+    if (!name) return;
+    let alive = true;
+    supabase.from("business_units").select("address").eq("name", name).maybeSingle()
+      .then(({ data, error }) => { if (!alive) return; if (error) setLoadWarn(w => [...w, "client address"]); setBuAddress(data?.address || ""); });
+    return () => { alive = false; };
+  }, [pr?.projects?.business_unit]);
 
   // CM opens a Submitted RFA → land on Summary tab for clean review experience
   useEffect(() => {
@@ -11626,7 +11969,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
   const fetchData = async () => {
     setLoading(true);
     const { data: vl } = await supabase.from("vendors")
-      .select("id, vendor_code, accreditation_status")
+      .select("id, vendor_code, accreditation_status, registered_via_rfa")
       .order("created_at", { ascending: false });
     if (vl && vl.length > 0) {
       const vendorCodes = vl.map(v => vendorRef(v));
@@ -11650,6 +11993,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
           authorized_representative: ci.authorized_representative || "",
           representative_title:      ci.representative_title || "",
           status:                    v.accreditation_status || "",
+          registered_via_rfa:        v.registered_via_rfa === true,
         };
       }));
     }
@@ -11659,7 +12003,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       budget_status, budget_code,
       reviewer_budget_status, reviewer_budget_code,
       plans_file_url, plans_file_name, tor_file_url, tor_file_name, specs_file_url, specs_file_name,
-      areas, projects (name, business_unit, project_code, address, areas),
+      areas, is_direct, projects (name, business_unit, project_code, address, areas),
       prepared:profiles!purchase_requests_prepared_by_fkey (full_name)`;
 
     const { data: projList } = await supabase.from("projects").select("id, name, project_code").order("name");
@@ -11672,7 +12016,8 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       if (rfa) {
         setRfaNumber(rfa.rfa_number); setStatus(rfa.status);
         setRfaCreatedBy(rfa.created_by);
-        if (rfa.noa_number) setGenForm(prev => ({ ...prev, noaNumber: rfa.noa_number }));
+        setRfaApprovedBy(rfa.approved_by || null);
+        setRfaNoaNumber(rfa.noa_number || "");
         setAwardedSlot(rfa.awarded_slot); setAwardReason(rfa.award_reason || "");
         if (rfa.alignment_data) {
           const ad = rfa.alignment_data;
@@ -11687,11 +12032,15 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
         const buName = rfa.purchase_requests?.projects?.business_unit;
         if (buName) { await fetchBuLogo(buName); }
         const prId = rfa.purchase_requests?.id;
+        // scope items, issued documents and RFQs are keyed by the PR number; contracts by the PR row id
+        const prNum = rfa.purchase_requests?.pr_number || rfa.pr_id;
         let docsArr = [];
-        if (prId) {
-          const { data: si } = await supabase.from("scope_items").select("*").eq("pr_id", prId).order("sort_order");
-          if (si) setScopeItems(si);
-          const { data: docs } = await supabase.from("rfa_documents").select("*").eq("pr_id", prId).order("revision_no", { ascending: false });
+        let siItems = [];
+        if (prNum) {
+          const { data: si } = await supabase.from("scope_items").select("*").eq("pr_id", prNum).order("sort_order");
+          if (si) { setScopeItems(si); siItems = si; }
+          // documents issued before 2026-11 were keyed by the PR row id; newer ones by the PR number
+          const { data: docs } = await supabase.from("rfa_documents").select("*").in("pr_id", [prNum, ...(prId ? [String(prId)] : [])]).order("revision_no", { ascending: false });
           docsArr = docs || [];
           setIssuedDocs(docsArr);
           if (docsArr.length > 0) fetchBuLogo(docsArr[0].gen_form_snapshot?.clientCompany);
@@ -11714,6 +12063,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
         }
         if (contract) setLinkedContract(contract);
         const { data: vs } = await supabase.from("rfa_vendors").select("*").eq("rfa_id", initialRfaId).order("slot");
+        if (!vs?.length) setVendors([{ ...defaultVendorSlot(1, siItems), completion_date: rfa.purchase_requests?.end_date || "" }]);
         if (vs?.length) {
           // Auto-merge duplicate slots for the same vendor (caused by re-submissions creating new slots)
           const seenVids = new Map(); // __vendor_id -> index in mergedRows
@@ -11748,10 +12098,10 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
             mergedRows.forEach((r, i) => { r.slot = i + 1; });
           }
           // Fetch RFQ submission metadata for each vendor slot (version, VAT status, price validity, attachment)
-          if (prId) {
+          if (prNum) {
             const vendorIds = mergedRows.map(r => r.payment_term_data?.__vendor_id).filter(Boolean);
             if (vendorIds.length > 0) {
-              const { data: rfqRows } = await supabase.from("rfqs").select("id").eq("pr_id", prId);
+              const { data: rfqRows } = await supabase.from("rfqs").select("id").eq("pr_id", prNum);
               const rfqIds = (rfqRows || []).map(r => r.id);
               if (rfqIds.length > 0) {
                 const { data: rvRows } = await supabase.from("rfq_vendors")
@@ -11793,7 +12143,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       }
     } else if (initialPrId) {
       const { data: prData } = await supabase.from("purchase_requests")
-        .select(PR_SELECT).eq("id", initialPrId).single();
+        .select(PR_SELECT).eq("pr_number", initialPrId).single();
       if (prData) {
         setPr(prData);
         const buName = prData.projects?.business_unit;
@@ -11963,7 +12313,10 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
   };
 
   // ── Document Generation ──────────────────────────────────────────────────────
-  const buildPageBodies = (gf, vComp) => {
+  const vendorsRaw = vendors, vendorListRaw = vendorList, prRaw = pr, scopeItemsRaw = scopeItems, awardReasonRaw = awardReason;
+  const buildPageBodies = (gfRaw, vComp) => {
+    // Everything printed is plain text: names and addresses typed by vendors or staff cannot add markup or scripts
+    const gf = escDeep(gfRaw), vendors = escDeep(vendorsRaw), vendorList = escDeep(vendorListRaw), pr = escDeep(prRaw), scopeItems = escDeep(scopeItemsRaw);
     const awarV    = vendors.find(v => v.slot === awardedSlot);
     const awarVi   = awarV ? vendors.indexOf(awarV) : -1;
     const awarVc   = awarVi >= 0 ? vComp[awarVi] : null;
@@ -12010,6 +12363,16 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       </td>`;
     const tsRow = (label, value) =>
       `<tr><td style="width:38%;font-weight:600;background:#fafafa">${label}</td><td>${value}</td></tr>`;
+    // Lays signature cells out n per row, padding the last row
+    const sigRows = (cells, n) => {
+      const out = [];
+      for (let i = 0; i < cells.length; i += n) {
+        const row = cells.slice(i, i + n);
+        while (row.length < n) row.push("<td></td>");
+        out.push(`<tr>${row.join("")}</tr>`);
+      }
+      return out.join("");
+    };
 
     // ── Page 2 body ───────────────────────────────────────────────────────────
     const page2 = (()=>{
@@ -12066,7 +12429,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       <div style="margin-bottom:14px">Dear ${salut},</div>
       ${isNOA?`
       <div style="text-align:justify;margin-bottom:12px;line-height:1.7">
-        We are pleased to inform you, <strong>${awarVInfo?.full_name||"[Contractor]"}</strong> (herein referred to as the &ldquo;Contractor&rdquo;) that the proposal for <strong>${pr?.projects?.name||"[Project]"}</strong>${pr?.description?` (herein referred to as the &ldquo;Project&rdquo;) of ${pr.description}`:""}${pr?.projects?.address?` located in ${pr.projects.address}`:""}, amounting to <strong>${numToWords(tot)} Philippine Pesos Only [Php${fmtN(tot)}]</strong> (herein referred to as the &ldquo;Contract Price&rdquo;) is hereby accepted by <strong>${gf.clientCompany}</strong>.
+        We are pleased to inform you, <strong>${awarVInfo?.full_name||"[Contractor]"}</strong> (herein referred to as the &ldquo;Contractor&rdquo;) that the proposal for <strong>${pr?.projects?.name||"[Project]"}</strong>${pr?.description?` (herein referred to as the &ldquo;Project&rdquo;) of ${pr.description}`:""}${(gf.projectAddress || pr?.projects?.address)?` located in ${gf.projectAddress || pr.projects.address}`:""}, amounting to <strong>${numToWords(tot)} Philippine Pesos Only [Php${fmtN(tot)}]</strong> (herein referred to as the &ldquo;Contract Price&rdquo;) is hereby accepted by <strong>${gf.clientCompany}</strong>.
       </div>
       ${(gf.scopeItems||[]).filter(s=>s.description).length>0?`
       <table class="ntbl" style="margin-bottom:12px">
@@ -12102,16 +12465,10 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       <div style="text-align:justify;margin-bottom:36px;line-height:1.7">Requisite project obligations can be found in the attached Term Sheet.</div>
       <div style="margin-bottom:36px;line-height:1.7">Very truly yours,</div>
       <table style="width:100%;border-collapse:collapse;margin-top:20px">
-        <tr>
-          ${sigBlock("Prepared by", gf.preparedByName||"________________________", gf.preparedByTitle||"Commercial Officer", gf.clientCompany)}
-          ${sigBlock("Reviewed by", gf.reviewedByName||"________________________", gf.reviewedByTitle, gf.clientCompany)}
-          ${sigBlock("Endorsed for Approval By", gf.endorsedByName||"________________________", gf.endorsedByTitle, gf.clientCompany)}
-        </tr>
-        <tr>
-          ${sigBlock("Approved By", gf.approvedBy1Name||"________________________", gf.approvedBy1Title, gf.clientCompany)}
-          ${sigBlock("Approved By", gf.approvedBy2Name||"________________________", gf.approvedBy2Title, gf.clientCompany)}
-          ${sigBlock("Accepted and Confirmed By", awarVInfo?.authorized_representative||awarVInfo?.contact_person||"________________________", awarVInfo?.representative_title||"General Manager", awarVInfo?.full_name||"")}
-        </tr>
+        ${sigRows([
+          ...signatoryBlocks(gf).map(b => sigBlock(b.role.replace(/ by$/, " By"), b.name || "________________________", b.title, gf.clientCompany)),
+          sigBlock("Accepted and Confirmed By", awarVInfo?.authorized_representative||awarVInfo?.contact_person||"________________________", awarVInfo?.representative_title||"General Manager", awarVInfo?.full_name||""),
+        ], 3)}
       </table>`;
     })();
 
@@ -12166,7 +12523,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       <table class="ptbl">
         <thead><tr><th colspan="2" style="text-align:left">1. PARTIES</th></tr></thead>
         <tbody>
-          ${tsRow(`<strong>${gf.clientCompany}</strong> (&ldquo;Client&rdquo;)`, `with official business address at ${gf.projectAddress||pr?.projects?.business_unit||"—"}`)}
+          ${tsRow(`<strong>${gf.clientCompany}</strong> (&ldquo;Client&rdquo;)`, `with official business address at ${gf.clientAddress||"—"}`)}
           ${tsRow(`<strong>${awarVInfo?.full_name||"[Contractor]"}</strong> (&ldquo;Contractor&rdquo;)`, `with address at ${awarVInfo?.address||"—"}`)}
         </tbody>
       </table>
@@ -12242,8 +12599,10 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     return { page2, page3, page4 };
   };
 
-  const printDocument = (gf, bodies) => {
-    localStorage.setItem("rfaGenForm", JSON.stringify(gf));
+  const printDocument = (gfRaw, bodies) => {
+    localStorage.setItem("rfaGenForm", JSON.stringify(gfRaw));
+    // Same as the page bodies: print everything as plain text
+    const gf = escDeep(gfRaw), vendors = escDeep(vendorsRaw), vendorList = escDeep(vendorListRaw), pr = escDeep(prRaw), awardReason = htmlEsc(awardReasonRaw);
 
     const awarV    = vendors.find(v => v.slot === awardedSlot);
     const awarVi   = awarV ? vendors.indexOf(awarV) : -1;
@@ -12406,7 +12765,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
         <tr><td colspan="4" style="font-size:7.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:#9CA3AF;padding:2px 3px 3px">Project</td></tr>
         <tr>
           <td style="padding:1px 3px;vertical-align:top"><span style="font-weight:700;color:#555">Project Name</span><br>${pr?.projects?.name || "—"}</td>
-          <td style="padding:1px 3px;vertical-align:top"><span style="font-weight:700;color:#555">Business Unit</span><br>${gf.projectAddress || pr?.projects?.business_unit || "—"}</td>
+          <td style="padding:1px 3px;vertical-align:top"><span style="font-weight:700;color:#555">Business Unit</span><br>${gf.clientCompany || pr?.projects?.business_unit || "—"}</td>
           <td style="padding:1px 3px;vertical-align:top"><span style="font-weight:700;color:#555">Project Code</span><br><span style="font-family:monospace">${pr?.projects?.project_code || "—"}</span></td>
           <td></td>
         </tr>
@@ -12504,13 +12863,16 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
 
       <div class="sec-hdr">APPROVALS</div>
       <table class="apptbl">
-        <tr>
-          ${sigBlock("Prepared by",   profile?.full_name,   profile?.position || "Commercial Officer", "")}
-          ${sigBlock("Reviewed by",   gf.reviewedByName,   gf.reviewedByTitle, "")}
-          ${sigBlock("Endorsed for Approval by", gf.endorsedByName, gf.endorsedByTitle, gf.clientCompany)}
-          ${sigBlock("Approved by",   gf.approvedBy1Name,  gf.approvedBy1Title, gf.clientCompany)}
-        </tr>
-        ${gf.approvedBy2Name?`<tr>${sigBlock("Approved by", gf.approvedBy2Name, gf.approvedBy2Title, gf.clientCompany)}<td colspan="3"></td></tr>`:""}
+        ${(() => {
+          const cells = signatoryBlocks(gf).map((b, i) => sigBlock(b.role, b.name, b.title, i < 2 ? "" : gf.clientCompany));
+          const out = [];
+          for (let i = 0; i < cells.length; i += 4) {
+            const row = cells.slice(i, i + 4);
+            while (row.length < 4) row.push("<td></td>");
+            out.push(`<tr>${row.join("")}</tr>`);
+          }
+          return out.join("");
+        })()}
       </table>
 
       <div style="margin-top:14px">
@@ -12571,14 +12933,13 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     }
     const nextRevNo = (issuedDocs[0]?.revision_no || 0) + 1;
 
-    // Auto-assign NOA control number on first issuance
-    let resolvedNoaNumber = genForm.noaNumber || "";
-    if (!resolvedNoaNumber && rfaId) {
-      const year = new Date().getFullYear();
-      const { count } = await supabase.from("rfas").select("id", { count: "exact", head: true }).not("noa_number", "is", null);
-      resolvedNoaNumber = `NOA-${year}-${String((count || 0) + 1).padStart(4, "0")}`;
-      await supabase.from("rfas").update({ noa_number: resolvedNoaNumber }).eq("id", rfaId);
-      setGenForm(prev => ({ ...prev, noaNumber: resolvedNoaNumber }));
+    // The NOA control number is typed by the officer (manual counting); keep it on the RFA
+    const resolvedNoaNumber = (genForm.noaNumber || "").trim();
+    if (!resolvedNoaNumber) { alert("Type the NOA control number first (Generate → NOA / Control No.)."); return; }
+    if (rfaId && resolvedNoaNumber !== rfaNoaNumber) {
+      const { error: noaErr } = await supabase.from("rfas").update({ noa_number: resolvedNoaNumber }).eq("id", rfaId);
+      if (noaErr) { alert("Could not save the NOA number: " + noaErr.message); return; }
+      setRfaNoaNumber(resolvedNoaNumber);
     }
 
     const bodies = {
@@ -12587,7 +12948,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       page4: page4EditRef.current?.innerHTML || "",
     };
     const { error } = await supabase.from("rfa_documents").insert({
-      pr_id: pr?.id,
+      pr_id: pr?.pr_number,
       doc_type: genForm.docType || "NOA+NTP",
       revision_no: nextRevNo,
       revision_comment: nextRevNo === 1 ? null : revisionComment || null,
@@ -12614,7 +12975,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
       if (newContract) setLinkedContract(newContract);
     }
 
-    const { data: docs } = await supabase.from("rfa_documents").select("*").eq("pr_id", pr?.id).order("revision_no", { ascending: false });
+    const { data: docs } = await supabase.from("rfa_documents").select("*").in("pr_id", [pr?.pr_number, ...(pr?.id ? [String(pr.id)] : [])].filter(Boolean)).order("revision_no", { ascending: false });
     setIssuedDocs(docs || []);
     setRevisionComment("");
     setShowPreviewModal(false);
@@ -12646,7 +13007,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
   // ── date compliance check ──
   const completionWarning = (v) => {
     if (!v.completion_date || !pr?.end_date) return null;
-    if (v.completion_date > pr.end_date) return { level: "red", msg: `Exceeds PR end date (${fmtShort(pr.end_date)})` };
+    if (v.completion_date > pr.end_date) return { level: "red", msg: `Exceeds ${pr.is_direct ? "target" : "PR"} end date (${fmtShort(pr.end_date)})` };
     return null;
   };
 
@@ -12681,7 +13042,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
 
     setSaving(true);
     try {
-      const prId = pr?.id || initialPrId;
+      const prId = pr?.pr_number || initialPrId;
       if (!prId) { alert("Could not determine the linked PR."); return; }
       // Keep current status — only action functions (submitRFA, approveRFA, returnRFA, withdrawRFA) change status
       const newStatus = status === "Draft" || !rfaId ? "Draft" : status;
@@ -12738,9 +13099,151 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     finally { setSaving(false); }
   };
 
+  const openRegister = (slot) => {
+    setRegSlot(slot); setRegError("");
+    setRegForm({ company_name: "", registered_address: "", authorized_representative: "", representative_title: "", rfq_email: "", primary_activity: "", contact_person: "", contact_position: "", cell_number: "", sendInvite: true });
+  };
+  const regMissing = () => {
+    const m = [];
+    if (!(regForm.company_name || "").trim()) m.push("Company name");
+    if (!(regForm.registered_address || "").trim()) m.push("Registered address");
+    if (!(regForm.authorized_representative || "").trim()) m.push("Authorized representative");
+    if (!(regForm.representative_title || "").trim()) m.push("Representative title");
+    const em = (regForm.rfq_email || "").trim();
+    if (!em) m.push("Email");
+    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) m.push("A valid email");
+    return m;
+  };
+  const registerVendor = async () => {
+    const miss = regMissing();
+    if (miss.length) { setRegError("Still needed: " + miss.join(", ")); return; }
+    const name = regForm.company_name.trim();
+    const dup = vendorList.find(vl => (vl.full_name || "").trim().toLowerCase() === name.toLowerCase());
+    if (dup) { setRegError(`${dup.full_name} is already in the Vendor Directory (${dup.status || "no status"}). Pick it from the list instead.`); return; }
+    setRegSaving(true); setRegError("");
+    try {
+      const ci = {
+        company_name: name,
+        registered_address: regForm.registered_address.trim(),
+        authorized_representative: regForm.authorized_representative.trim(),
+        representative_title: regForm.representative_title.trim(),
+        rfq_email: regForm.rfq_email.trim(),
+        primary_activity: (regForm.primary_activity || "").trim(),
+        contact_person: (regForm.contact_person || "").trim(),
+        contact_position: (regForm.contact_position || "").trim(),
+        cell_number: (regForm.cell_number || "").trim(),
+      };
+      // One database step: vendor + details + an accreditation link tied to this vendor (all or nothing)
+      const { data: res, error: rErr } = await supabase.rpc("register_rfa_vendor", { p: ci });
+      if (rErr || !res?.id) {
+        const m = rErr?.message || "unknown error";
+        setRegError(isNetworkError(m) ? CONNECTION_DROPPED_SAVE_MSG
+          : /DUPLICATE:|MISSING:/.test(m) ? m.replace(/^.*?(DUPLICATE|MISSING):\s*/, "")
+          : "Could not register the vendor: " + m + (m.includes("register_rfa_vendor") ? "\n\nRun supabase/migrations/direct_rfa.sql first." : ""));
+        return;
+      }
+      const vRow = { id: res.id };
+      const email = ci.rfq_email;
+      let inviteNote = "";
+      if (regForm.sendInvite) {
+        const url = buildInviteUrl(window.location.origin, res.token);
+        const sent = await sendEmail(email, "Vendor Accreditation Invitation – Commercial & Contract Management System",
+          `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;">
+            <h2 style="color:#3F3F3F;">Vendor Accreditation Invitation</h2>
+            <p>${htmlEsc(name)} has been added to our vendor list. Please complete your accreditation so we can continue working with you.</p>
+            <p>Click the link below to check your company details and upload the required documents:</p>
+            <p style="margin:24px 0;"><a href="${url}" style="background:#3F3F3F;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:600;">Complete Accreditation</a></p>
+            <p style="font-size:12px;color:#888;">Or copy this link: ${url}</p>
+            <hr style="border:none;border-top:1px solid #eee;margin:24px 0;" />
+            <p style="font-size:11px;color:#aaa;">This invitation was sent by ${htmlEsc(profile?.full_name || "the procurement team")}.</p>
+          </div>`);
+        inviteNote = sent ? `Accreditation invitation sent to ${email}.` : `The invitation email to ${email} could not be sent. Use Resend on Vendors › Accreditation (Invited).`;
+      } else {
+        inviteNote = "No invitation was emailed. Use Resend on Vendors › Accreditation (Invited) when you're ready.";
+      }
+      const entry = { id: vRow.id, full_name: name, primary_activity: ci.primary_activity, address: ci.registered_address,
+        contact_person: ci.contact_person, contact_position: ci.contact_position, cell_number: ci.cell_number, rfq_email: email, telephone: "",
+        authorized_representative: ci.authorized_representative, representative_title: ci.representative_title, status: "Draft", registered_via_rfa: true };
+      setVendorList(prev => [entry, ...prev]);
+      updateVendor(regSlot, "vendor_id", String(vRow.id));
+      setRegSlot(null);
+      alert(`${name} was registered and added to this RFA.${inviteNote ? "\n\n" + inviteNote : ""}`);
+    } catch (e) {
+      setRegError(isNetworkError(e?.message || "") ? CONNECTION_DROPPED_SAVE_MSG : "Could not register the vendor: " + (e?.message || e));
+    } finally { setRegSaving(false); }
+  };
+
+  // Fill the generate form for THIS RFA: client from the business unit, signatories by award amount, NOA from the RFA
+  const openGenerate = async () => {
+    const warn = [...loadWarn];
+    try {
+      const noaQ = supabase.from("rfa_documents").select("issued_at, noa:gen_form_snapshot->>noaNumber").order("issued_at", { ascending: false }).limit(25)
+        .then(({ data, error }) => { if (error) return; setLastNoa(lastNoaNumber((data || []).map(d => ({ issued_at: d.issued_at, gen_form_snapshot: { noaNumber: d.noa } })))); });
+      const ids = [rfaCreatedBy, rfaApprovedBy].filter(Boolean);
+      const { data: people, error: pErr } = ids.length ? await supabase.from("profiles").select("id, full_name, position").in("id", ids) : { data: [] };
+      if (pErr) warn.push("names");
+      const who = id => (people || []).find(x => x.id === id);
+      const prepP = who(rfaCreatedBy) || (rfaCreatedBy ? null : profile);
+      const revP = who(rfaApprovedBy);
+      const awardIdx = vendors.findIndex(x => x.slot === awardedSlot);
+      const amount = awardIdx >= 0 ? (vComputed[awardIdx]?.tot || 0) : 0;
+      const band = Math.round((Number(amount) || 0) * 100) / 100 > sigSettings.threshold ? "high" : "low";
+      const list = buildSignatories({
+        amount, settings: sigSettings,
+        preparer: { name: prepP?.full_name || "", title: prepP?.position || "Commercial Officer" },
+        reviewer: { name: revP?.full_name || "", title: revP?.position || "Commercial Manager" },
+      });
+      const SIG_FIELDS = ["preparedByName","preparedByTitle","reviewedByName","reviewedByTitle","endorsedByName","endorsedByTitle","endorsed2ByName","endorsed2ByTitle","approvedBy1Name","approvedBy1Title"];
+      setGenForm(f => {
+        const same = f.__rfaId && String(f.__rfaId) === String(rfaId);
+        const fresh = applySignatories({
+          ...f, __rfaId: rfaId, __band: band,
+          clientCompany: (same && f.clientCompany) || pr?.projects?.business_unit || "",
+          clientAddress: (same && f.clientAddress) || buAddress || "",
+          projectAddress: (same && f.projectAddress) || pr?.projects?.address || "",
+          noaNumber: (same && f.noaNumber) || rfaNoaNumber || "",
+          docDate: (same && f.docDate) || new Date().toISOString().slice(0, 10),
+          salutTitle: same ? f.salutTitle : "",
+          docType: same ? f.docType : "NOA+NTP",
+          scopeItems: same && f.scopeItems?.length ? f.scopeItems : scopeItems.map(si => ({ id: uid(), description: si.description || "" })),
+        }, list);
+        // Same RFA and same amount band: keep names typed earlier, fill only blanks
+        if (same && f.__band === band) SIG_FIELDS.forEach(k => { if ((f[k] || "").trim()) fresh[k] = f[k]; });
+        return fresh;
+      });
+      await noaQ;
+    } catch (e) {
+      warn.push("form (" + (e?.message || e) + ")");
+    }
+    setGenWarn(warn);
+    setShowGenModal(true);
+    fetchBuLogo(pr?.projects?.business_unit || "");
+  };
+
+  // A vendor registered from an RFA can be awarded once; the next award waits for full accreditation.
+  // Checked fresh against the database at submit/approve; if the check cannot run, the action is stopped.
+  const awardBlockedMsg = async () => {
+    const { vendors: vs, awardedSlot: slot, vendorList: vl, rfaId: id } = awardRef.current;
+    const av = (vs || []).find(x => x.slot === slot);
+    const info = av ? (vl || []).find(x => String(x.id) === String(av.vendor_id)) : null;
+    if (!info || !info.registered_via_rfa) return "";
+    const { data: vrow, error: vErr } = await supabase.from("vendors").select("accreditation_status").eq("id", info.id).maybeSingle();
+    if (vErr) return "Could not check the vendor's accreditation (" + vErr.message + "). Please try again.";
+    if (vrow?.accreditation_status === "Accredited") return "";
+    const { data: rows, error } = await supabase.from("rfa_vendors")
+      .select("rfa_id, slot, rfas!inner(id, rfa_number, status, awarded_slot)")
+      .eq("payment_term_data->>__vendor_id", String(info.id))
+      .in("rfas.status", ["Approved", "Completed"]);
+    if (error) return "Could not check this vendor's earlier awards (" + error.message + "). Please try again.";
+    const prior = (rows || []).filter(r => String(r.rfa_id) !== String(id) && r.rfas?.awarded_slot === r.slot);
+    if (canAwardVendor({ ...info, status: vrow?.accreditation_status }, prior.length)) return "";
+    return `${info.full_name} was registered from an RFA and has already been awarded (${prior.map(r => r.rfas?.rfa_number).filter(Boolean).join(", ") || "another RFA"}). It can be awarded again after its accreditation is complete.`;
+  };
+
   const submitRFA = async () => {
     if (!rfaId) { alert("Save the RFA as draft first before submitting."); return; }
     if (!awardedSlot) { alert("Please select a recommended vendor before submitting for review."); return; }
+    { const msg = await awardBlockedMsg(); if (msg) { alert(msg); return; } }
     if (!alignment.scopeWith?.trim() || !alignment.scopeDate || !alignment.timelineWith?.trim() || !alignment.timelineDate) {
       alert("Please complete the Scope & Timeline Alignment section before submitting.\n\nBoth 'Confirmed with' and 'Date confirmed' are required for Scope of Works and Timeline."); return;
     }
@@ -12786,11 +13289,13 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
 
   const approveRFA = async () => {
     if (!rfaId) return;
+    { const msg = await awardBlockedMsg(); if (msg) { alert(msg); return; } }
     setActionSaving(true);
     try {
-      const { error } = await supabase.from("rfas").update({ status: "Approved" }).eq("id", rfaId);
-      if (error) { alert("Error: " + error.message); return; }
+      const { error } = await supabase.from("rfas").update({ status: "Approved", approved_by: profile.id, approved_at: new Date().toISOString() }).eq("id", rfaId);
+      if (error) { alert(error.message.includes("AWARD_ONCE") ? error.message.replace(/^.*AWARD_ONCE:\s*/, "") : "Error: " + error.message); return; }
       setStatus("Approved");
+      setRfaApprovedBy(profile.id);
       if (rfaCreatedBy && rfaCreatedBy !== profile.id) {
         await supabase.from("notifications").insert({
           user_id: rfaCreatedBy, type: "rfa_approved",
@@ -12875,6 +13380,11 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     return { tot, ptLabel, sectionDone, autoAmts, ptd, ptt };
   });
 
+  // The header buttons are registered only when the deps below change, so they call the latest
+  // save/submit/approve through this ref (otherwise they would save old text and repeat old validation alerts)
+  const headerActs = useRef({});
+  useEffect(() => { headerActs.current = { saveRFA, submitRFA, approveRFA, withdrawRFA, openGenerate }; });
+
   useEffect(() => {
     setHeaderContent({
       subtitle: (
@@ -12940,14 +13450,14 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                 title={genTitle}
                 disabled={genDisabled}
                 style={{ ...styles.btnSecondary, display: "flex", alignItems: "center", gap: 5, opacity: genDisabled ? 0.45 : 1, cursor: genDisabled ? "not-allowed" : "pointer" }}
-                onClick={() => { if (genDisabled) return; setGenForm(f => ({ ...f, projectAddress: pr?.projects?.address || f.projectAddress || "", preparedByName: f.preparedByName || profile?.full_name || "", preparedByTitle: f.preparedByTitle || profile?.position || "Commercial Officer", docDate: f.docDate || new Date().toISOString().slice(0,10), scopeItems: f.scopeItems?.length ? f.scopeItems : scopeItems.map(si => ({ id: uid(), description: si.description || "" })) })); setShowGenModal(true); fetchBuLogo(genForm.clientCompany); }}>
+                onClick={() => { if (genDisabled) return; headerActs.current.openGenerate(); }}>
                 📄 Generate / Revise
               </button>
             );
           })()}
           {(status === "Draft" || status === "Returned" || status === "Completed" || !rfaId) && (<>
-            <button style={styles.btnSecondary} onClick={() => saveRFA()} disabled={saving}>{saving ? "Saving…" : "Save Draft"}</button>
-            <button style={styles.btnPrimary} onClick={submitRFA} disabled={saving || actionSaving || !rfaId}
+            <button style={styles.btnSecondary} onClick={() => headerActs.current.saveRFA()} disabled={saving}>{saving ? "Saving…" : "Save Draft"}</button>
+            <button style={styles.btnPrimary} onClick={() => headerActs.current.submitRFA()} disabled={saving || actionSaving || !rfaId}
               title={!rfaId ? "Save as draft first" : undefined}
               onMouseOver={e => e.currentTarget.style.opacity = "0.9"}
               onMouseOut={e => e.currentTarget.style.opacity = "1"}>
@@ -12955,11 +13465,11 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
             </button>
           </>)}
           {status === "Submitted" && (can(profile, "rfa.approve") ? (<>
-            <button style={styles.btnSecondary} onClick={() => saveRFA()} disabled={saving}>{saving ? "Saving…" : "Save Changes"}</button>
+            <button style={styles.btnSecondary} onClick={() => headerActs.current.saveRFA()} disabled={saving}>{saving ? "Saving…" : "Save Changes"}</button>
             <button style={styles.btnDanger} onClick={() => setReturnModal(true)} disabled={actionSaving}>Return</button>
-            <button style={styles.btnSuccess} onClick={approveRFA} disabled={actionSaving}>{actionSaving ? "Approving…" : "Approve"}</button>
+            <button style={styles.btnSuccess} onClick={() => headerActs.current.approveRFA()} disabled={actionSaving}>{actionSaving ? "Approving…" : "Approve"}</button>
           </>) : (
-            <button style={styles.btnAmber} onClick={withdrawRFA} disabled={actionSaving}>{actionSaving ? "Withdrawing…" : "Withdraw"}</button>
+            <button style={styles.btnAmber} onClick={() => headerActs.current.withdrawRFA()} disabled={actionSaving}>{actionSaving ? "Withdrawing…" : "Withdraw"}</button>
           ))}
           {status === "Approved" && can(profile, "rfa.approve") && (
             <button style={styles.btnSecondary} onClick={() => setReturnModal(true)} disabled={actionSaving}>Return for Revision</button>
@@ -13179,10 +13689,59 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
         );
       })()}
 
+      {/* ── Register new vendor (Direct RFA) ── */}
+      {regSlot != null && (() => {
+        const lbl = { fontSize: 11, fontWeight: 600, color: C.textSec, marginBottom: 4, display: "block" };
+        const inp = { ...styles.input, margin: 0, fontSize: 12 };
+        const F = (key, label, opts = {}) => (
+          <div style={{ gridColumn: opts.wide ? "1 / -1" : undefined }}>
+            <label style={lbl} htmlFor={`reg-${key}`}>{label}{opts.req && <span style={styles.required}>*</span>}</label>
+            <input id={`reg-${key}`} type={opts.type || "text"} value={regForm[key] || ""} maxLength={200}
+              onChange={e => setRegForm(f => ({ ...f, [key]: e.target.value }))} style={inp} />
+          </div>
+        );
+        return (
+          <div role="dialog" aria-modal="true" aria-labelledby="reg-title" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 2100, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+            onKeyDown={e => { if (e.key === "Escape" && !regSaving) setRegSlot(null); }}>
+            <div style={{ background: "#fff", borderRadius: 14, width: "100%", maxWidth: 620, maxHeight: "90vh", overflowY: "auto", boxShadow: "0 12px 48px rgba(0,0,0,0.22)" }}>
+              <div style={{ padding: "16px 22px", borderBottom: `1px solid ${C.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <div id="reg-title" style={{ fontSize: 15, fontWeight: 700, color: C.textPri }}>Register new vendor</div>
+                  <div style={{ fontSize: 11, color: C.textTer, marginTop: 2 }}>Saved to the Vendor Directory as New, accreditation pending. It can be awarded once before accreditation.</div>
+                </div>
+                <button aria-label="Close" disabled={regSaving} onClick={() => setRegSlot(null)} style={{ background: "none", border: "none", cursor: "pointer", color: C.textTer, fontSize: 20, padding: 4 }}>✕</button>
+              </div>
+              <div style={{ padding: "16px 22px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                {F("company_name", "Company name", { req: true, wide: true })}
+                {F("registered_address", "Registered address", { req: true, wide: true })}
+                {F("authorized_representative", "Authorized representative", { req: true })}
+                {F("representative_title", "Representative title", { req: true })}
+                {F("rfq_email", "Email", { req: true, type: "email" })}
+                {F("cell_number", "Mobile")}
+                {F("contact_person", "Contact person")}
+                {F("contact_position", "Contact position")}
+                {F("primary_activity", "Primary activity / trade", { wide: true })}
+                <label style={{ gridColumn: "1 / -1", display: "flex", gap: 8, alignItems: "center", fontSize: 12, color: C.textPri, cursor: "pointer" }}>
+                  <input type="checkbox" checked={!!regForm.sendInvite} onChange={e => setRegForm(f => ({ ...f, sendInvite: e.target.checked }))} />
+                  Email the vendor an accreditation invitation to complete their compliance documents
+                </label>
+                <div style={{ gridColumn: "1 / -1", fontSize: 11, color: C.textTer }}>Starred fields are what the NOA, NTP, Term Sheet and Contract Agreement print.</div>
+                {regError && <div role="alert" style={{ gridColumn: "1 / -1", background: C.redBg, color: C.redText, borderRadius: 8, padding: "8px 12px", fontSize: 12 }}>{regError}</div>}
+              </div>
+              <div style={{ padding: "12px 22px", borderTop: `1px solid ${C.border}`, display: "flex", justifyContent: "flex-end", gap: 10 }}>
+                <button style={styles.btnGhost} disabled={regSaving} onClick={() => setRegSlot(null)}>Cancel</button>
+                <button style={{ ...styles.btnPrimary, opacity: regSaving ? 0.7 : 1 }} disabled={regSaving} onClick={registerVendor}>{regSaving ? "Registering…" : "Register and use in this slot"}</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* ── Generate Package Modal ── */}
       {showGenModal && (() => {
         const gfLbl = { fontSize: 10, fontWeight: 600, color: C.textTer, textTransform: "uppercase", marginBottom: 3 };
         const gfInput = { ...styles.input, margin: 0, fontSize: 11 };
+        // Called as a function (not <GRow/>) so the inputs are not re-created on every keystroke and keep focus
         const GRow = ({ label, field, placeholder, wide }) => (
           <div style={{ gridColumn: wide ? "1 / -1" : undefined }}>
             <div style={gfLbl}>{label}</div>
@@ -13204,6 +13763,11 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
               </div>
 
               <div style={{ padding:"20px 24px", display:"flex", flexDirection:"column", gap:20 }}>
+                {genWarn.length > 0 && (
+                  <div role="alert" style={{ background:C.amberBg, color:C.amberText, borderRadius:8, padding:"8px 12px", fontSize:11, fontWeight:600 }}>
+                    Some details could not be loaded ({genWarn.join(", ")}), so defaults or blanks are shown. Check them before printing, or reload the page.
+                  </div>
+                )}
 
                 {/* Client & Project */}
                 <div>
@@ -13222,15 +13786,17 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                     </div>
                   </div>
                   <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
-                    <GRow label="Client Company Name" field="clientCompany" placeholder="e.g. Plushomes Communities, Inc." wide />
+                    {GRow({ label: "Client (business unit)", field: "clientCompany", placeholder: "From the project's business unit", wide: true })}
+                    {GRow({ label: "Client office address", field: "clientAddress", placeholder: "Set it once in Settings › Business Units", wide: true })}
                     <div>
                       <div style={gfLbl}>Document Date</div>
                       <input type="date" value={genForm.docDate||""} onChange={e=>setGenForm(f=>({...f,docDate:e.target.value}))} style={gfInput} />
                     </div>
                     <div>
-                      <div style={gfLbl}>NOA / Control No. <span style={{ color:C.textTer, fontWeight:400, textTransform:"none" }}>(auto-generated on first issuance)</span></div>
+                      <div style={gfLbl}>NOA / Control No. <span style={styles.required}>*</span></div>
                       <input value={genForm.noaNumber||""} onChange={e=>setGenForm(f=>({...f,noaNumber:e.target.value}))}
-                        placeholder="e.g. NOA-2025-0001" style={gfInput} />
+                        placeholder="Type your control number" style={gfInput} aria-label="NOA control number" />
+                      <div style={{ fontSize:10, color:C.textTer, marginTop:3 }}>{lastNoa ? <>Last used in the app: <strong>{lastNoa}</strong></> : "No NOA issued in the app yet."}</div>
                     </div>
                     <div>
                       <div style={gfLbl}>Addressee Title</div>
@@ -13245,7 +13811,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                         <option value="Arch.">Arch.</option>
                       </select>
                     </div>
-                    <GRow label="Project Address / Location" field="projectAddress" placeholder="e.g. Northville, Caloocan City" />
+                    {GRow({ label: "Project site address", field: "projectAddress", placeholder: "e.g. Northville, Caloocan City" })}
                     <div>
                       <div style={gfLbl}>Procurement Strategy</div>
                       <div style={{ ...gfInput, background: C.offWhite, color: C.textPri, cursor: "default" }}>{procurementStrategy}</div>
@@ -13295,23 +13861,28 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
 
                 {/* Approval Chain */}
                 <div>
-                  <div style={{ fontSize:11, fontWeight:700, color:C.textPri, marginBottom:10, textTransform:"uppercase", letterSpacing:"0.04em" }}>Approval Chain</div>
+                  <div style={{ fontSize:11, fontWeight:700, color:C.textPri, marginBottom:4, textTransform:"uppercase", letterSpacing:"0.04em" }}>Approval Chain</div>
+                  <div style={{ fontSize:10, color:C.textTer, marginBottom:10 }}>
+                    Filled from the award amount ({genForm.__band === "high" ? "more than" : "up to"} ₱{Number(sigSettings.threshold).toLocaleString("en-PH")}) and Settings › RFA Signatories. You can still edit the names here.
+                  </div>
                   <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
                     <div style={{ gridColumn:"1/-1", fontWeight:600, fontSize:10, color:C.textTer, textTransform:"uppercase" }}>① Prepared by</div>
-                    <GRow label="Name" field="preparedByName" placeholder="Full name" />
-                    <GRow label="Title / Position" field="preparedByTitle" placeholder="e.g. Commercial Officer" />
+                    {GRow({ label: "Name", field: "preparedByName", placeholder: "Full name" })}
+                    {GRow({ label: "Title / Position", field: "preparedByTitle", placeholder: "e.g. Commercial Officer" })}
                     <div style={{ gridColumn:"1/-1", fontWeight:600, fontSize:10, color:C.textTer, textTransform:"uppercase", marginTop:4 }}>② Reviewed by</div>
-                    <GRow label="Name" field="reviewedByName" placeholder="Full name" />
-                    <GRow label="Title / Position" field="reviewedByTitle" placeholder="e.g. Commercial Lead" />
+                    {GRow({ label: "Name", field: "reviewedByName", placeholder: "Full name" })}
+                    {GRow({ label: "Title / Position", field: "reviewedByTitle", placeholder: "e.g. Commercial Lead" })}
                     <div style={{ gridColumn:"1/-1", fontWeight:600, fontSize:10, color:C.textTer, textTransform:"uppercase", marginTop:4 }}>③ Endorsed for Approval by</div>
-                    <GRow label="Name" field="endorsedByName" placeholder="Full name" />
-                    <GRow label="Title / Position" field="endorsedByTitle" placeholder="e.g. AVP, Design and Construction Head" />
-                    <div style={{ gridColumn:"1/-1", fontWeight:600, fontSize:10, color:C.textTer, textTransform:"uppercase", marginTop:4 }}>④ Approved by (Finance / Operations)</div>
-                    <GRow label="Name" field="approvedBy1Name" placeholder="Full name" />
-                    <GRow label="Title / Position" field="approvedBy1Title" placeholder="e.g. Head of Finance & Accounting" />
-                    <div style={{ gridColumn:"1/-1", fontWeight:600, fontSize:10, color:C.textTer, textTransform:"uppercase", marginTop:4 }}>⑤ Approved by (President) — optional</div>
-                    <GRow label="Name" field="approvedBy2Name" placeholder="Full name" />
-                    <GRow label="Title / Position" field="approvedBy2Title" placeholder="e.g. President" />
+                    {GRow({ label: "Name", field: "endorsedByName", placeholder: "Full name" })}
+                    {GRow({ label: "Title / Position", field: "endorsedByTitle", placeholder: "e.g. AVP, Design and Construction Head" })}
+                    {(genForm.__band === "high" || (genForm.endorsed2ByName || "").trim() !== "") && <>
+                      <div style={{ gridColumn:"1/-1", fontWeight:600, fontSize:10, color:C.textTer, textTransform:"uppercase", marginTop:4 }}>③ Endorsed for Approval by (second)</div>
+                      {GRow({ label: "Name", field: "endorsed2ByName", placeholder: "Full name" })}
+                      {GRow({ label: "Title / Position", field: "endorsed2ByTitle", placeholder: "e.g. Finance Head" })}
+                    </>}
+                    <div style={{ gridColumn:"1/-1", fontWeight:600, fontSize:10, color:C.textTer, textTransform:"uppercase", marginTop:4 }}>④ Approved by</div>
+                    {GRow({ label: "Name", field: "approvedBy1Name", placeholder: "Full name" })}
+                    {GRow({ label: "Title / Position", field: "approvedBy1Title", placeholder: "e.g. Finance Head" })}
                   </div>
                 </div>
 
@@ -13327,6 +13898,8 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
               <div style={{ padding:"14px 24px", borderTop:`1px solid ${C.border}`, display:"flex", justifyContent:"flex-end", gap:10, position:"sticky", bottom:0, background:"#fff" }}>
                 <button style={styles.btnGhost} onClick={()=>setShowGenModal(false)}>Cancel</button>
                 <button style={styles.btnPrimary} onClick={() => {
+                    if (!(genForm.noaNumber || "").trim()) { alert("Type the NOA control number first."); return; }
+                    if (!(genForm.clientCompany || "").trim()) { alert("Fill in the Client (business unit). Set the business unit on the project in Projects."); return; }
                     setPreviewBodies(buildPageBodies(genForm, vComputed));
                     setShowGenModal(false);
                     setShowPreviewModal(true);
@@ -13542,14 +14115,15 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
               {/* ── Card header bar ── */}
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 18px", background: "#F9FAFB", borderBottom: `1px solid #F3F4F6` }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <div style={{ fontSize: 10, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.07em", color: C.textSec }}>Purchase Request Details</div>
+                  <div style={{ fontSize: 10, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.07em", color: C.textSec }}>{pr?.is_direct ? "Project & Works (no PR)" : "Purchase Request Details"}</div>
+                  {pr?.is_direct && <DirectTag />}
                   {pr?.is_rush && <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: "#FEE2E2", color: C.redText, border: "1px solid #FECACA" }}>🚨 Rush</span>}
                   {prRfaSequence > 1 && <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: C.amberBg, color: C.amberText, border: "1px solid #FCD34D" }}>⚠ RFA #{prRfaSequence} for this PR</span>}
                 </div>
-                <button onClick={() => setShowPRModal(true)}
+                {!pr?.is_direct && <button onClick={() => setShowPRModal(true)}
                   style={{ ...styles.btnSecondary, padding: "4px 12px", fontSize: 11, display: "flex", alignItems: "center", gap: 5 }}>
                   View Full PR
-                </button>
+                </button>}
               </div>
 
               {/* ── Main body: categories stacked vertically, sub-fields in a row ── */}
@@ -13762,7 +14336,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 24px", borderTop: `1px solid ${C.border}`, background: C.offWhite, borderRadius: "0 0 14px 14px" }}>
                 <button onClick={() => setShowPRModal(false)}
                   style={{ ...styles.btnSecondary, padding: "7px 18px", fontSize: 12 }}>Close</button>
-                <button onClick={() => { setShowPRModal(false); if (setSelectedPRId) { setSelectedPRId(pr?.id); setPage("detail"); } }}
+                <button onClick={() => { setShowPRModal(false); if (setSelectedPRId) { setSelectedPRId(pr?.pr_number); setPage("detail"); } }}
                   style={{ ...styles.btnPrimary, padding: "7px 18px", fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
                   Go to PR →
                 </button>
@@ -13895,12 +14469,17 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                       }
                       return (
                         <div style={{ position: "relative", marginBottom: 5 }}>
-                          <select value={v.vendor_id} onChange={e => { updateVendor(v.slot, "vendor_id", e.target.value); exitOverride(); }}
+                          <select value={v.vendor_id} aria-label={`Vendor ${vi + 1}`} onChange={e => {
+                              if (e.target.value === "__register__") { openRegister(v.slot); return; }
+                              updateVendor(v.slot, "vendor_id", e.target.value); exitOverride(); }}
                             style={{ width: "100%", padding: "5px 9px", borderRadius: 7, border: `1px solid ${isOverriding ? C.coral : C.border}`, background: "white", color: v.vendor_id ? C.textPri : C.textTer, fontSize: 12, fontWeight: 600, fontFamily: "inherit", cursor: "pointer", outline: "none" }}>
                             <option value="">Select vendor…</option>
-                            {vendorList
+                            {(pr?.is_direct ? directVendorOptions(vendorList, awardCounts, [v.vendor_id]) : vendorList)
                               .filter(vl => !vendors.some(ov => ov.slot !== v.slot && String(ov.vendor_id) === String(vl.id)))
-                              .map(vl => <option key={vl.id} value={vl.id}>{vl.full_name}{vl.status && vl.status !== "Accredited" ? ` (${vl.status})` : ""}</option>)}
+                              .map(vl => <option key={vl.id} value={vl.id} disabled={!!vl.disabled}>
+                                {vl.full_name}{vl.disabled ? " (awarded once, waiting for accreditation)" : vl.registered_via_rfa && vl.status !== "Accredited" ? " (New, accreditation pending)" : vl.status && vl.status !== "Accredited" ? ` (${vl.status})` : ""}
+                              </option>)}
+                            {pr?.is_direct && can(profile, "rfa.direct") && <option value="__register__">+ Register new vendor…</option>}
                           </select>
                           {isOverriding && (
                             <button onClick={exitOverride} title="Cancel change"
@@ -14866,7 +15445,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
           </SectionRow>
 
           {/* ── 5. Timeline & Warranty ── */}
-          <SectionRow num={5} sKey="timeline" icon="📅" title="Timeline & Warranty" subtitle="Commencement type and work duration determine the schedule — completion is checked against PR end date"
+          <SectionRow num={5} sKey="timeline" icon="📅" title="Timeline & Warranty" subtitle={`Commencement type and work duration determine the schedule — completion is checked against ${pr?.is_direct ? "the target" : "PR"} end date`}
             summaryFn={(v, vi) => {
               const vc = vComputed[vi];
               const ptd = v.payment_term_data || {};
@@ -14944,14 +15523,14 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                         const ok = calcEndStr <= pr.end_date;
                         return { ok, msg: ok
                           ? `✓ Calculated completion: ${fmtShort(calcEndStr)} (${durLabel})`
-                          : `⚠ Calculated completion: ${fmtShort(calcEndStr)} (${durLabel}) — exceeds PR work end date` };
+                          : `⚠ Calculated completion: ${fmtShort(calcEndStr)} (${durLabel}) — exceeds ${pr?.is_direct ? "target" : "PR work"} end date` };
                       }
                       // noa_ntp / receipt_dp — delegate to shared helper
                       const shared = computeTimelineFeasibility(v, pr);
                       if (shared) {
                         const txt = shared.ok
                           ? `✓ Days to Completion: ${shared.total} days (${shared.breakdown}) · Available: ${shared.avail} days`
-                          : `⚠ Days to Completion: ${shared.total} days (${shared.breakdown}) · Available: ${shared.avail} days — may not be doable before PR end date`;
+                          : `⚠ Days to Completion: ${shared.total} days (${shared.breakdown}) · Available: ${shared.avail} days — may not be doable before ${pr?.is_direct ? "target" : "PR"} end date`;
                         return { ok: shared.ok, msg: txt };
                       }
                       return null;
@@ -14982,12 +15561,12 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                               const col  = ok ? C.greenText : C.redText;
                               const bg   = ok ? "#D1FAE5"   : "#FEE2E2";
                               const bord = ok ? "#86EFAC"   : "#FCA5A5";
-                              const lbl  = ok ? `✓ ${vsD}d before PR deadline` : `⚠ ${Math.abs(vsD)}d over PR deadline`;
+                              const lbl  = ok ? `✓ ${vsD}d before ${pr?.is_direct ? "target end date" : "PR deadline"}` : `⚠ ${Math.abs(vsD)}d over ${pr?.is_direct ? "target end date" : "PR deadline"}`;
                               return <div style={{ marginTop: 5 }}><span style={{ fontSize: 10, fontWeight: 700, padding: "2px 9px", borderRadius: 20, background: bg, color: col, border: `1px solid ${bord}` }}>{lbl}</span></div>;
                             })()}
                             {pr?.end_date && (
                               <div style={{ fontSize: 10, color: C.textTer, marginTop: 4 }}>
-                                PR work end date: <span style={{ fontWeight: 600, color: C.textSec }}>{fmtShort(pr.end_date)}</span>
+                                {pr?.is_direct ? "Target end date" : "PR work end date"}: <span style={{ fontWeight: 600, color: C.textSec }}>{fmtShort(pr.end_date)}</span>
                                 {v.completion_date && v.completion_date !== pr.end_date && (
                                   <span> · <span style={{ color: C.coral, cursor: "pointer", fontWeight: 600 }}
                                     onClick={() => updateVendor(v.slot, "completion_date", pr.end_date)}>Reset to PR date</span></span>
@@ -15026,7 +15605,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                                 const col  = ok ? C.greenText : C.redText;
                                 const bg   = ok ? "#D1FAE5"   : "#FEE2E2";
                                 const bord = ok ? "#86EFAC"   : "#FCA5A5";
-                                const lbl  = ok ? `✓ ${vsD}d before PR deadline` : `⚠ ${Math.abs(vsD)}d over PR deadline`;
+                                const lbl  = ok ? `✓ ${vsD}d before ${pr?.is_direct ? "target end date" : "PR deadline"}` : `⚠ ${Math.abs(vsD)}d over ${pr?.is_direct ? "target end date" : "PR deadline"}`;
                                 return <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 9px", borderRadius: 20, background: bg, color: col, border: `1px solid ${bord}` }}>{lbl}</span>;
                               })() : null;
                               return (
@@ -15043,7 +15622,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                                   <div style={{ marginTop: 6 }}>
                                     <div style={{ ...lbl, color: C.redText }}>Justification <span style={{ color: C.redText }}>*</span></div>
                                     <textarea value={ptd.completion_delay_justification} onChange={e => updatePtData(v.slot, "completion_delay_justification", e.target.value)}
-                                      rows={2} placeholder="Explain why this schedule may exceed the PR work end date…"
+                                      rows={2} placeholder={`Explain why this schedule may exceed the ${pr?.is_direct ? "target" : "PR work"} end date…`}
                                       style={{ ...styles.input, margin: 0, resize: "vertical", fontSize: 11 }} />
                                   </div>
                                 )}
@@ -15362,8 +15941,8 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                   const prBg   = vsDeadline >= 0 ? "#D1FAE5"   : "#FEE2E2";
                   const prBord = vsDeadline >= 0 ? "#86EFAC"   : "#FCA5A5";
                   const prLabel = vsDeadline >= 0
-                    ? `✓ ${vsDeadline}d before PR deadline`
-                    : `⚠ ${Math.abs(vsDeadline)}d over PR deadline`;
+                    ? `✓ ${vsDeadline}d before ${pr?.is_direct ? "target end date" : "PR deadline"}`
+                    : `⚠ ${Math.abs(vsDeadline)}d over ${pr?.is_direct ? "target end date" : "PR deadline"}`;
                   prNode = <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 9px", borderRadius: 20, background: prBg, color: prCol, border: `1px solid ${prBord}` }}>{prLabel}</span>;
                 }
 
@@ -17102,7 +17681,7 @@ export default function App() {
 
   const activeSidebarPage = ["create", "detail", "edit_pr"].includes(page) ? "dashboard"
     : ["rfp_create", "rfp_detail"].includes(page) ? "rfps"
-    : ["rfa_form"].includes(page) ? "rfa_list"
+    : ["rfa_form", "rfa_direct"].includes(page) ? "rfa_list"
     : ["vendors", "vendors_acc"].includes(page) ? "vendors_dir"
     : ["contract_detail", "agreements", "agreement_form"].includes(page) ? "contracts"
     : page;
@@ -17122,6 +17701,7 @@ export default function App() {
     users:        "Users & Roles",
     rfa_list:        "Recommendations for Award",
     rfa_form:        "Rec. for Award",
+    rfa_direct:      "New RFA (no PR)",
     contracts:       "Contracts",
     contract_detail: "Contract Detail",
     agreements:      "Construction Agreements",
@@ -17146,6 +17726,7 @@ export default function App() {
     users:        <UsersPage        profile={profile} />,
     cost_reports: <CostReportsPage profile={profile} />,
     rfa_list:        <RFAListPage       profile={profile} setPage={setPage} setSelectedRFAId={setSelectedRFAId} setRfaPRId={setRfaPRId} />,
+    rfa_direct:      <DirectRFAStartPage profile={profile} setPage={setPage} setSelectedRFAId={setSelectedRFAId} setRfaPRId={setRfaPRId} />,
     rfa_form:        <RFAFormPage       profile={profile} setPage={setPage} rfaId={selectedRFAId} prId={rfaPRId} setSelectedPRId={setSelectedPRId} setSelectedContractId={setSelectedContractId} />,
     contracts:       <ContractsListPage profile={profile} setPage={setPage} setSelectedContractId={setSelectedContractId} />,
     contract_detail: <ContractDetailPage profile={profile} setPage={setPage} contractId={selectedContractId} setSelectedRFAId={setSelectedRFAId} setRfaPRId={setRfaPRId} />,
