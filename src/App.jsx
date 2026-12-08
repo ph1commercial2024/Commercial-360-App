@@ -12,6 +12,7 @@ import { isNetworkError, timedFetch, CONNECTION_DROPPED_SAVE_MSG } from "./lib/f
 import { emptyAgreement, loadAgreement, agreementData, agreementMissing, isSuggested, renderAgreement, agreementNo, agreementFileName, parseAmount, pesoWords, pesoFigures, WORK_TYPES, DP_SUGGESTIONS, BILLING_TYPES, BILLING_SUGGESTIONS, RETENTION_SUGGESTIONS, PRICE_TYPES, PRICE_SUGGESTIONS, COMMENCEMENT_SUGGESTIONS, dpWording } from "./lib/agreement";
 import agreementTemplateUrl from "./assets/construction_agreement_template.docx?url";
 import { htmlEsc, escDeep } from "./lib/html";
+import { pagesToDocx, wordLetterhead, docxFileName } from "./lib/wordExport";
 import { DEFAULT_SIGNATORIES, parseSignatorySettings, buildSignatories, applySignatories, signatoryBlocks, canAwardVendor, directVendorOptions, lastNoaNumber, directStartMissing } from "./lib/directRfa";
 import { PROJECT_TYPES, AREA_KIND_LABEL, defaultAreas, setTowerCount, towerCount, addArea, hasAreaName, activeAreas, totalUnits, areaSummary, areaNames, switchType } from "./lib/projectAreas";
 import DatePicker from "react-datepicker";
@@ -312,7 +313,7 @@ function can(profile, action) {
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
 const fmt = (d) => d ? new Date(d).toLocaleDateString("en-PH", { month: "long", day: "numeric", year: "numeric" }) : "—";
 const fmtShort = (d) => d ? new Date(d).toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric" }) : "—";
-const fmtCurrency = (n) => n ? `₱${Number(n).toLocaleString("en-PH", { minimumFractionDigits: 2 })}` : "—";
+const fmtCurrency = (n) => n ? `₱${Number(n).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—";
 
 // ─── ICONS ────────────────────────────────────────────────────────────────────
 const Icon = ({ name, size = 14, color = "currentColor" }) => {
@@ -7312,7 +7313,7 @@ function VendorsPage({ profile, tab = "directory", sidebarCollapsed = false, set
     return <span style={{ marginLeft: 4, fontSize: 9 }}>{sortDir === "asc" ? "↑" : "↓"}</span>;
   };
 
-  const fmtCurrency = (n) => n ? `₱${Number(n).toLocaleString("en-PH", { minimumFractionDigits: 2 })}` : "—";
+  const fmtCurrency = (n) => n ? `₱${Number(n).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—";
   const fmt = (d) => d ? new Date(d).toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric" }) : "—";
   const STATUS_COLORS = {
     "Draft":        { bg: "#F1F0EE", color: "#5F5E5A" },
@@ -12273,14 +12274,14 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
 
     // 1. Core reason
     if (isNegotiatedOrRepeat) {
-      lines.push(`${wName} is the sole qualified vendor for this ${procurementStrategy} procurement, with a total contract amount of ₱${wTotal.toLocaleString("en-PH", { minimumFractionDigits: 2 })}.`);
+      lines.push(`${wName} is the sole qualified vendor for this ${procurementStrategy} procurement, with a total contract amount of ₱${wTotal.toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`);
     } else {
       // Competitive: note spread vs. next-lowest
       const otherTots = candidates.filter(c => c.v.slot !== wV.slot).map(c => c.vc.tot);
       const nextLowest = otherTots.length > 0 ? Math.min(...otherTots) : null;
       const spreadPct  = nextLowest && nextLowest > 0 ? ((nextLowest - wTotal) / nextLowest * 100).toFixed(1) : null;
-      const spreadNote = spreadPct ? ` (${spreadPct}% below the next lowest bid of ₱${nextLowest.toLocaleString("en-PH", { minimumFractionDigits: 2 })})` : "";
-      lines.push(`${wName} submitted the lowest compliant bid at ₱${wTotal.toLocaleString("en-PH", { minimumFractionDigits: 2 })}${spreadNote}.`);
+      const spreadNote = spreadPct ? ` (${spreadPct}% below the next lowest bid of ₱${nextLowest.toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : "";
+      lines.push(`${wName} submitted the lowest compliant bid at ₱${wTotal.toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${spreadNote}.`);
     }
 
     // 2. Accreditation status
@@ -12326,7 +12327,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     const today = gf.docDate
       ? new Date(gf.docDate + "T00:00:00").toLocaleDateString("en-PH", { year: "numeric", month: "long", day: "numeric" })
       : new Date().toLocaleDateString("en-PH", { year: "numeric", month: "long", day: "numeric" });
-    const fmtN  = n => Number(n||0).toLocaleString("en-PH", { minimumFractionDigits: 2 });
+    const fmtN  = n => Number(n||0).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
     const payText = (v, vc) => {
       const ptdV = v.payment_term_data || {};
@@ -12614,7 +12615,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     const today = gf.docDate
       ? new Date(gf.docDate + "T00:00:00").toLocaleDateString("en-PH", { year: "numeric", month: "long", day: "numeric" })
       : new Date().toLocaleDateString("en-PH", { year: "numeric", month: "long", day: "numeric" });
-    const fmtN  = n => Number(n||0).toLocaleString("en-PH", { minimumFractionDigits: 2 });
+    const fmtN  = n => Number(n||0).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
     // per-vendor column data
     const cols = vendors.map((v, vi) => {
@@ -12738,7 +12739,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
         </div>
         <div style="text-align:right;font-size:8.5px;color:#555;line-height:1.6">
           ${gf.noaNumber ? `<div style="font-size:8px">${gf.noaNumber}</div>` : ""}
-          ${rfaNumber ? `<div style="font-size:8px">Reference: ${rfaNumber}</div>` : ""}
+          ${rfaNumber ? `<div style="font-size:8px">Reference: ${htmlEsc(rfaNumber)}</div>` : ""}
         </div>
       </div>`;
 
@@ -12916,7 +12917,7 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <base href="${window.location.origin}/">
-  <title>Procurement Package — ${rfaNumber||"RFA"}</title>
+  <title>Procurement Package — ${htmlEsc(rfaNumber||"RFA")}</title>
   <style>${css}</style>
 </head>
 <body>
@@ -12981,6 +12982,24 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     setShowPreviewModal(false);
     setShowGenModal(false);
     printDocument({ ...genForm, noaNumber: resolvedNoaNumber }, bodies);
+  };
+
+  // Word (.docx) copy of the NOA/NTP, Contract Agreement and Term Sheet, for editing in Microsoft Word.
+  // bodies are the same HTML the print uses (already escaped); gfRaw supplies the letterhead details.
+  const downloadWord = (gfRaw, bodies, rev) => {
+    try {
+      const g = escDeep(gfRaw || {});
+      const logo = typeof buLogoUrl === "string" && /^(data:image\/|https:\/\/)/.test(buLogoUrl) ? buLogoUrl : "";
+      const lh = wordLetterhead({ logo, company: g.clientCompany, noaNumber: g.noaNumber, reference: htmlEsc(rfaNumber || "") });
+      const blob = pagesToDocx([bodies.page2, bodies.page3, bodies.page4].map(b => lh + (b || "")), { title: rfaNumber || "RFA" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = docxFileName(rfaNumber, gfRaw?.noaNumber, rev);
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      alert("The Word file could not be made: " + (e?.message || e));
+    }
   };
 
   const printIssuedDoc = (record) => {
@@ -13589,6 +13608,10 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                         onClick={() => printIssuedDoc(doc)}>
                         → Print
                       </button>
+                      <button style={{ ...styles.btnSecondary, fontSize:10, padding:"4px 10px" }} title="Download this version as a Word file you can edit. Opens in Microsoft Word for Windows or Mac."
+                        onClick={() => downloadWord(doc.gen_form_snapshot, { page2: doc.page2_html, page3: doc.page3_html, page4: doc.page4_html }, doc.revision_no)}>
+                        ⬇ Word
+                      </button>
                     </div>
                   </div>
                 );
@@ -14042,6 +14065,14 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
                     />
                   )}
                   <button type="button" style={styles.btnGhost} onClick={() => setShowPreviewModal(false)}>Cancel</button>
+                  <button type="button" style={styles.btnSecondary} title="Download these pages, with your edits, as a DRAFT Word file (not issued). Opens in Microsoft Word for Windows or Mac."
+                    onClick={() => downloadWord({ ...genForm, noaNumber: (genForm.noaNumber || "").trim() }, {
+                      page2: page2EditRef.current?.innerHTML || "",
+                      page3: page3EditRef.current?.innerHTML || "",
+                      page4: page4EditRef.current?.innerHTML || "",
+                    }, "DRAFT")}>
+                    ⬇ Word (.docx)
+                  </button>
                   <button type="button" style={{ ...styles.btnPrimary, opacity: canIssue ? 1 : 0.5, cursor: canIssue ? "pointer" : "default" }}
                     disabled={!canIssue}
                     onClick={issueDocument}>
