@@ -12600,10 +12600,12 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     return { page2, page3, page4 };
   };
 
-  const printDocument = (gfRaw, bodies) => {
-    localStorage.setItem("rfaGenForm", JSON.stringify(gfRaw));
-    // Same as the page bodies: print everything as plain text
-    const gf = escDeep(gfRaw), vendors = escDeep(vendorsRaw), vendorList = escDeep(vendorListRaw), pr = escDeep(prRaw), awardReason = htmlEsc(awardReasonRaw);
+  // Page 1 (Recommendation for Award) body, shared by the print window and the Word file.
+  // logoHtml: logo markup for the header (the print shows a placeholder when there is no logo).
+  const buildRecommendationBody = (gfRaw, logoHtml) => {
+    // Same as the page bodies: print everything as plain text.
+    // The procurement strategy lives on the RFA (not in the Generate form), so take it from there.
+    const gf = escDeep({ ...gfRaw, procurementStrategy, procurementJustification, repeatOrderRef, bulkProjects, allProjects }), vendors = escDeep(vendorsRaw), vendorList = escDeep(vendorListRaw), pr = escDeep(prRaw), awardReason = htmlEsc(awardReasonRaw);
 
     const awarV    = vendors.find(v => v.slot === awardedSlot);
     const awarVi   = awarV ? vendors.indexOf(awarV) : -1;
@@ -12686,78 +12688,18 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
         ${company ? `<div style="font-size:8.5px;color:#444">${company}</div>` : ""}
       </td>`;
 
-    // ── CSS ─────────────────────────────────────────────────────────────────
-    const css = `
-      *{box-sizing:border-box;font-family:Arial,sans-serif}
-      html{background:#7a7a7a;margin:0;padding:0}
-      body{margin:0;padding:28px 0;background:#7a7a7a;min-height:100vh}
-      .pg{width:210mm;min-height:297mm;padding:16mm 14mm;background:#fff;margin:0 auto 28px;
-          box-shadow:0 4px 24px rgba(0,0,0,0.35);font-size:9.5px;color:#111;
-          position:relative;overflow:hidden}
-      h1.dt{font-size:11px;font-weight:700;text-transform:uppercase;text-align:center;margin:0 0 7px;letter-spacing:.04em}
-      h2.dt{font-size:10.5px;font-weight:700;text-transform:uppercase;text-align:center;margin:0 0 4px}
-      .htbl{width:100%;border-collapse:collapse;margin-bottom:10px;font-size:9.5px}
-      .htbl td{padding:2px 4px;vertical-align:top}
-      .htbl .lb{font-weight:700;white-space:nowrap;width:100px}
-      .vt{width:100%;border-collapse:collapse;font-size:9.5px;margin:8px 0}
-      .vt th,.vt td{border:1px solid #ccc;padding:3px 5px;vertical-align:top}
-      .vt thead th{background:${C.coralLight};font-weight:700;text-align:center;font-size:9.5px}
-      .rl{background:#f6f6f6;font-weight:600;width:140px}
-      .awd{background:#FEF3C7;font-weight:700}
-      .vt thead th.awd{background:#FDE68A;color:#78350F}
-      .sh td{background:${C.coralLight};color:${C.coral};font-weight:700;text-align:center;font-size:8px;text-transform:uppercase;letter-spacing:.04em}
-      .rec{margin:10px 0}
-      .sec-hdr{font-weight:700;font-size:9.5px;text-transform:uppercase;border-bottom:1.5px solid ${C.coral};padding-bottom:3px;margin:11px 0 7px}
-      .apptbl{width:100%;border-collapse:collapse;margin-top:14px}
-      .attbl{border-collapse:collapse;font-size:9.5px}
-      .attbl td,.attbl th{border:1px solid #ccc;padding:3px 7px}
-      .ntbl{border-collapse:collapse;width:100%;margin:8px 0}
-      .pg-num{position:absolute;bottom:12px;right:14px;font-size:8px;color:#888}
-      .ntbl th,.ntbl td{border:1px solid #888;padding:4px 8px;font-size:9px}
-      .ptbl{width:100%;border-collapse:collapse;font-size:9px;margin:5px 0}
-      .ptbl th,.ptbl td{border:1px solid #ccc;padding:3px 6px;vertical-align:top}
-      .ptbl th{background:${C.coralLight};font-weight:700}
-      ol{margin:5px 0;padding-left:20px;line-height:1.65}
-      .tri-footer{position:absolute;bottom:0;left:0;right:0;height:60px;display:flex;align-items:center;justify-content:center}
-      .tri-footer img{width:100%;height:auto;display:block}
-      @media print{
-        html,body{background:none;margin:0;padding:0}
-        .pg{margin:0;box-shadow:none;padding:15mm 13mm;width:100%;min-height:auto}
-        .pb{page-break-before:always;break-before:page}
-        @page{size:A4 portrait;margin:0}
-      }`;
-
-    // ── Letterhead (pages 2-4) ───────────────────────────────────────────────
-    const letterhead = () =>
-      `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;padding-bottom:10px;border-bottom:2px solid ${C.coral}">
-        <div style="display:flex;align-items:center;gap:10px">
-          ${buLogoUrl
-            ? `<img src="${buLogoUrl}" style="height:42px;width:auto;object-fit:contain;max-width:120px" />`
-            : `<div style="width:88px;height:38px;border:1.5px dashed #bbb;display:flex;align-items:center;justify-content:center;font-size:7px;color:#bbb;letter-spacing:.07em;text-transform:uppercase">Logo</div>`
-          }
-          <div style="font-weight:700;color:#111;font-size:9px">${gf.clientCompany}</div>
-        </div>
-        <div style="text-align:right;font-size:8.5px;color:#555;line-height:1.6">
-          ${gf.noaNumber ? `<div style="font-size:8px">${gf.noaNumber}</div>` : ""}
-          ${rfaNumber ? `<div style="font-size:8px">Reference: ${htmlEsc(rfaNumber)}</div>` : ""}
-        </div>
-      </div>`;
-
-    // ── PAGE 1: Recommendation for Award ────────────────────────────────────
-    const page1 = `
-    <div class="pg">
+    return `
       ${isCompetitiveShortfall ? `<div style="background:#FEF3C7;border:1px solid #F59E0B;border-radius:6px;padding:8px 14px;margin-bottom:14px;font-size:10px;color:#92400E;font-weight:700">⚠ DRAFT — Non-Compliant: Competitive Bid requires minimum 2 vendors invited (${invitedCount} invited). This document is for review purposes only and cannot be used for official award.</div>` : ""}
-      <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:10px;padding-bottom:10px;border-bottom:2px solid ${C.coral}">
-        ${buLogoUrl
-          ? `<img src="${buLogoUrl}" style="height:42px;width:auto;object-fit:contain;max-width:120px" />`
-          : `<div style="width:88px;height:38px;border:1.5px dashed #bbb;display:flex;align-items:center;justify-content:center;font-size:7px;color:#bbb;letter-spacing:.07em;text-transform:uppercase">Logo</div>`
-        }
-        <div style="text-align:right;font-size:8.5px;color:#555;line-height:1.6">
-          <div style="font-weight:700;color:#111;font-size:9px">${gf.clientCompany}</div>
-          <div>${today}</div>
-          <div>RFA No. ${rfaNumber||"—"}</div>
-        </div>
-      </div>
+      <table style="width:100%;border-collapse:collapse;margin-bottom:10px;border-bottom:2px solid ${C.coral}">
+        <tr>
+          <td style="vertical-align:top;padding:0 0 10px">${logoHtml}</td>
+          <td style="vertical-align:top;text-align:right;font-size:8.5px;color:#555;line-height:1.6;padding:0 0 10px">
+            <div style="font-weight:700;color:#111;font-size:9px">${gf.clientCompany}</div>
+            <div>${today}</div>
+            <div>RFA No. ${rfaNumber ? htmlEsc(rfaNumber) : "—"}</div>
+          </td>
+        </tr>
+      </table>
       <div style="text-align:center;margin-bottom:10px">
         <div style="font-size:15px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;border-bottom:2.5px solid ${C.coral};padding-bottom:5px;display:inline-block">RECOMMENDATION FOR AWARD</div>
       </div>
@@ -12901,8 +12843,75 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
           </table>`;
         })()}
       </div>
-      <div class="pg-num">Page 1 of 4</div>
-    </div>`;
+    `;
+  };
+
+  const printDocument = (gfRaw, bodies) => {
+    localStorage.setItem("rfaGenForm", JSON.stringify(gfRaw));
+    const gf = escDeep(gfRaw);
+
+    // ── CSS ─────────────────────────────────────────────────────────────────
+    const css = `
+      *{box-sizing:border-box;font-family:Arial,sans-serif}
+      html{background:#7a7a7a;margin:0;padding:0}
+      body{margin:0;padding:28px 0;background:#7a7a7a;min-height:100vh}
+      .pg{width:210mm;min-height:297mm;padding:16mm 14mm;background:#fff;margin:0 auto 28px;
+          box-shadow:0 4px 24px rgba(0,0,0,0.35);font-size:9.5px;color:#111;
+          position:relative;overflow:hidden}
+      h1.dt{font-size:11px;font-weight:700;text-transform:uppercase;text-align:center;margin:0 0 7px;letter-spacing:.04em}
+      h2.dt{font-size:10.5px;font-weight:700;text-transform:uppercase;text-align:center;margin:0 0 4px}
+      .htbl{width:100%;border-collapse:collapse;margin-bottom:10px;font-size:9.5px}
+      .htbl td{padding:2px 4px;vertical-align:top}
+      .htbl .lb{font-weight:700;white-space:nowrap;width:100px}
+      .vt{width:100%;border-collapse:collapse;font-size:9.5px;margin:8px 0}
+      .vt th,.vt td{border:1px solid #ccc;padding:3px 5px;vertical-align:top}
+      .vt thead th{background:${C.coralLight};font-weight:700;text-align:center;font-size:9.5px}
+      .rl{background:#f6f6f6;font-weight:600;width:140px}
+      .awd{background:#FEF3C7;font-weight:700}
+      .vt thead th.awd{background:#FDE68A;color:#78350F}
+      .sh td{background:${C.coralLight};color:${C.coral};font-weight:700;text-align:center;font-size:8px;text-transform:uppercase;letter-spacing:.04em}
+      .rec{margin:10px 0}
+      .sec-hdr{font-weight:700;font-size:9.5px;text-transform:uppercase;border-bottom:1.5px solid ${C.coral};padding-bottom:3px;margin:11px 0 7px}
+      .apptbl{width:100%;border-collapse:collapse;margin-top:14px}
+      .attbl{border-collapse:collapse;font-size:9.5px}
+      .attbl td,.attbl th{border:1px solid #ccc;padding:3px 7px}
+      .ntbl{border-collapse:collapse;width:100%;margin:8px 0}
+      .pg-num{position:absolute;bottom:12px;right:14px;font-size:8px;color:#888}
+      .ntbl th,.ntbl td{border:1px solid #888;padding:4px 8px;font-size:9px}
+      .ptbl{width:100%;border-collapse:collapse;font-size:9px;margin:5px 0}
+      .ptbl th,.ptbl td{border:1px solid #ccc;padding:3px 6px;vertical-align:top}
+      .ptbl th{background:${C.coralLight};font-weight:700}
+      ol{margin:5px 0;padding-left:20px;line-height:1.65}
+      .tri-footer{position:absolute;bottom:0;left:0;right:0;height:60px;display:flex;align-items:center;justify-content:center}
+      .tri-footer img{width:100%;height:auto;display:block}
+      @media print{
+        html,body{background:none;margin:0;padding:0}
+        .pg{margin:0;box-shadow:none;padding:15mm 13mm;width:100%;min-height:auto}
+        .pb{page-break-before:always;break-before:page}
+        @page{size:A4 portrait;margin:0}
+      }`;
+
+    // ── Letterhead (pages 2-4) ───────────────────────────────────────────────
+    const letterhead = () =>
+      `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;padding-bottom:10px;border-bottom:2px solid ${C.coral}">
+        <div style="display:flex;align-items:center;gap:10px">
+          ${buLogoUrl
+            ? `<img src="${htmlEsc(buLogoUrl)}" style="height:42px;width:auto;object-fit:contain;max-width:120px" />`
+            : `<div style="width:88px;height:38px;border:1.5px dashed #bbb;display:flex;align-items:center;justify-content:center;font-size:7px;color:#bbb;letter-spacing:.07em;text-transform:uppercase">Logo</div>`
+          }
+          <div style="font-weight:700;color:#111;font-size:9px">${gf.clientCompany}</div>
+        </div>
+        <div style="text-align:right;font-size:8.5px;color:#555;line-height:1.6">
+          ${gf.noaNumber ? `<div style="font-size:8px">${gf.noaNumber}</div>` : ""}
+          ${rfaNumber ? `<div style="font-size:8px">Reference: ${htmlEsc(rfaNumber)}</div>` : ""}
+        </div>
+      </div>`;
+
+    // ── PAGE 1: Recommendation for Award ────────────────────────────────────
+    const logoHtml = buLogoUrl
+      ? `<img src="${htmlEsc(buLogoUrl)}" style="display:block;height:42px;width:auto;object-fit:contain;max-width:120px" />`
+      : `<div style="width:88px;height:38px;border:1.5px dashed #bbb;display:flex;align-items:center;justify-content:center;font-size:7px;color:#bbb;letter-spacing:.07em;text-transform:uppercase">Logo</div>`;
+    const page1 = `<div class="pg">${buildRecommendationBody(gfRaw, logoHtml)}<div class="pg-num">Page 1 of 4</div></div>`;
 
     // ── PAGES 2–4: use pre-built bodies ─────────────────────────────────────
     const page2 = `<div class="pg pb">${letterhead()}${bodies.page2}<div class="pg-num">Page 2 of 4</div><div class="tri-footer"><img src="PH1%20Footer.png" alt="" /></div></div>`;
@@ -12984,14 +12993,23 @@ function RFAFormPage({ profile, setPage, rfaId: initialRfaId, prId: initialPrId,
     printDocument({ ...genForm, noaNumber: resolvedNoaNumber }, bodies);
   };
 
-  // Word (.docx) copy of the NOA/NTP, Contract Agreement and Term Sheet, for editing in Microsoft Word.
-  // bodies are the same HTML the print uses (already escaped); gfRaw supplies the letterhead details.
+  // Word (.docx) copy of the whole package (Recommendation for Award, NOA/NTP, Contract Agreement,
+  // Term Sheet), for editing in Microsoft Word. bodies are the same HTML the print uses (already
+  // escaped); gfRaw supplies the letterhead details. Page 1 is built from the RFA as it is now, as in print.
   const downloadWord = (gfRaw, bodies, rev) => {
     try {
       const g = escDeep(gfRaw || {});
       const logo = typeof buLogoUrl === "string" && /^(data:image\/|https:\/\/)/.test(buLogoUrl) ? buLogoUrl : "";
       const lh = wordLetterhead({ logo, company: g.clientCompany, noaNumber: g.noaNumber, reference: htmlEsc(rfaNumber || "") });
-      const blob = pagesToDocx([bodies.page2, bodies.page3, bodies.page4].map(b => lh + (b || "")), { title: rfaNumber || "RFA" });
+      // A problem building page 1 should not cost the user the rest of the package
+      let page1;
+      try {
+        page1 = buildRecommendationBody(gfRaw || {}, logo ? `<img src="${htmlEsc(logo)}" height="42" style="height:42px" />` : "");
+      } catch (e) {
+        console.error("Recommendation for Award page could not be built", e);
+        page1 = `<p><b>RECOMMENDATION FOR AWARD</b></p><p>This page could not be produced. Print it from the app (→ Print) instead.</p>`;
+      }
+      const blob = pagesToDocx([page1, ...[bodies.page2, bodies.page3, bodies.page4].map(b => lh + (b || ""))], { title: rfaNumber || "RFA" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url; a.download = docxFileName(rfaNumber, gfRaw?.noaNumber, rev);

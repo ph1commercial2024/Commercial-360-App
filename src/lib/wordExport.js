@@ -19,6 +19,18 @@ export const WORD_CSS = `
   .ptbl th,.ptbl td{border:1px solid #ccc;padding:3px 6px;vertical-align:top}
   .ptbl th{background:#FDF1EF;font-weight:bold}
   ol{margin:5px 0;line-height:1.65}
+  .vt{width:100%;font-size:9.5px;margin:8px 0}
+  .vt th,.vt td{border:1px solid #ccc;padding:3px 5px;vertical-align:top}
+  .vt thead th{background:#FDF1EF;font-weight:bold;text-align:center}
+  .rl{background:#f6f6f6;font-weight:bold;width:140px}
+  .awd{background:#FEF3C7;font-weight:bold}
+  .vt thead th.awd{background:#FDE68A;color:#78350F}
+  .sh td{background:#FDF1EF;color:#ED6055;font-weight:bold;text-align:center;font-size:8px;text-transform:uppercase}
+  .rec{margin:10px 0}
+  .sec-hdr{font-weight:bold;font-size:9.5px;text-transform:uppercase;border-bottom:1.5px solid #ED6055;padding-bottom:3px;margin:11px 0 7px}
+  .apptbl{width:100%}
+  .attbl{font-size:9.5px}
+  .attbl td,.attbl th{border:1px solid #ccc;padding:3px 7px}
 `;
 
 // Letterhead as a table (Word ignores the on-screen flex layout). logo: data: URI or "".
@@ -53,11 +65,18 @@ export function wordify(html) {
       '<p style="margin:30px 10px 3px;border-top:1px solid #333;font-size:2px;line-height:2px">&nbsp;</p>');
 }
 
-const pageHtml = (p, title) =>
-  `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${htmlEsc(title)}</title><style>${WORD_CSS}</style></head><body>${wordify(p)}</body></html>`;
+// Starts a part on a new page. A page-break-before paragraph inside the part (rather than a separate
+// Word page-break paragraph between parts) avoids a blank page when the previous part fills its page.
+const PAGE_BREAK = '<p style="page-break-before:always;margin:0;font-size:1px;line-height:1px">&nbsp;</p>';
+// Word always adds a paragraph after a closing table; at normal size it can spill onto its own page
+// when the table (e.g. the signatures) ends at the page bottom. A 1px paragraph at the end takes its place.
+const PART_END = '<p style="margin:0;font-size:1px;line-height:1px">&nbsp;</p>';
 
-// pages: HTML strings (user text already escaped). Each page becomes its own HTML part, with a real
-// Word page break between them (Word ignores CSS page breaks inside imported HTML).
+const pageHtml = (p, title, newPage) =>
+  `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${htmlEsc(title)}</title><style>${WORD_CSS}</style></head><body>${newPage ? PAGE_BREAK : ""}${wordify(p)}${PART_END}</body></html>`;
+
+// pages: HTML strings (user text already escaped). Each page becomes its own HTML part, each after
+// the first starting on a new page.
 export function pagesToDocx(pages, { title = "Document", asBlob = typeof Blob !== "undefined" } = {}) {
   const zip = new PizZip();
   zip.file("[Content_Types].xml",
@@ -80,8 +99,7 @@ export function pagesToDocx(pages, { title = "Document", asBlob = typeof Blob !=
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 ${rels}
 </Relationships>`);
-  const body = pages.map((_, i) =>
-    (i === 0 ? "" : `    <w:p><w:r><w:br w:type="page"/></w:r></w:p>\n`) + `    <w:altChunk r:id="chunk${i + 1}"/>`).join("\n");
+  const body = pages.map((_, i) => `    <w:altChunk r:id="chunk${i + 1}"/>`).join("\n");
   // A4 portrait, about 14 mm side margins (twips: 1 mm ≈ 56.7)
   zip.file("word/document.xml",
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -91,9 +109,9 @@ ${body}
     <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="907" w:right="794" w:bottom="907" w:left="794" w:header="454" w:footer="454" w:gutter="0"/></w:sectPr>
   </w:body>
 </w:document>`);
-  pages.forEach((p, i) => zip.file(`word/page${i + 1}.htm`, "\ufeff" + pageHtml(p, title)));
+  pages.forEach((p, i) => zip.file(`word/page${i + 1}.htm`, "\ufeff" + pageHtml(p, title, i > 0)));
   return zip.generate({ type: asBlob ? "blob" : "uint8array", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", compression: "DEFLATE" });
 }
 
 export const docxFileName = (rfaNumber, noaNumber, rev) =>
-  `${[rfaNumber || "RFA", (noaNumber || "").trim(), rev === "DRAFT" ? "DRAFT" : rev ? `v${rev}` : ""].filter(Boolean).join(" ").replace(/[\\/:*?"<>|]+/g, "-")} - NOA NTP Contract Term Sheet.docx`;
+  `${[rfaNumber || "RFA", (noaNumber || "").trim(), rev === "DRAFT" ? "DRAFT" : rev ? `v${rev}` : ""].filter(Boolean).join(" ").replace(/[\\/:*?"<>|]+/g, "-")} - Procurement Package.docx`;

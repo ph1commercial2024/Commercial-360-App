@@ -15,9 +15,16 @@ describe('Word export of the RFA package', () => {
     expect(zip.file('word/page1.htm').asText()).toContain('<title>RFA &lt;x&gt;</title>');
   });
 
-  it('puts the documents in order with a real Word page break between each', () => {
+  it('puts the documents in order, each after the first starting on a new page', () => {
     const doc = zip.file('word/document.xml').asText();
-    expect(doc.match(/<w:br w:type="page"\/>/g)).toHaveLength(2);
+    // no separate page-break paragraphs: they add a blank page when a document fills its page
+    expect(doc).not.toContain('w:br');
+    expect(zip.file('word/page1.htm').asText()).not.toContain('page-break-before');
+    for (const f of ['word/page2.htm', 'word/page3.htm'])
+      expect(zip.file(f).asText()).toMatch(/<body><p style="page-break-before:always/);
+    // a part ending in a table (signatures) must end with a 1px paragraph, or Word adds a blank page
+    for (const f of ['word/page1.htm', 'word/page2.htm', 'word/page3.htm'])
+      expect(zip.file(f).asText()).toMatch(/<p style="margin:0;font-size:1px;line-height:1px">&nbsp;<\/p><\/body>/);
     expect(doc.indexOf('chunk1')).toBeLessThan(doc.indexOf('chunk2'));
     expect(doc.indexOf('chunk2')).toBeLessThan(doc.indexOf('chunk3'));
     expect(doc.trim().startsWith('<?xml')).toBe(true);
@@ -63,8 +70,8 @@ describe('Word export of the RFA package', () => {
   });
 
   it('file name is safe and names the RFA, NOA and revision', () => {
-    expect(docxFileName('RFA-2026-0005', 'NOA/2026:01', 2)).toBe('RFA-2026-0005 NOA-2026-01 v2 - NOA NTP Contract Term Sheet.docx');
-    expect(docxFileName(null, '', null)).toBe('RFA - NOA NTP Contract Term Sheet.docx');
-    expect(docxFileName('RFA-2026-0005', ' NOA-1 ', 'DRAFT')).toBe('RFA-2026-0005 NOA-1 DRAFT - NOA NTP Contract Term Sheet.docx');
+    expect(docxFileName('RFA-2026-0005', 'NOA/2026:01', 2)).toBe('RFA-2026-0005 NOA-2026-01 v2 - Procurement Package.docx');
+    expect(docxFileName(null, '', null)).toBe('RFA - Procurement Package.docx');
+    expect(docxFileName('RFA-2026-0005', ' NOA-1 ', 'DRAFT')).toBe('RFA-2026-0005 NOA-1 DRAFT - Procurement Package.docx');
   });
 });
